@@ -1,6 +1,7 @@
 import { execFileSync } from 'child_process';
 import { spawn, type IPty } from 'node-pty';
 import { OutputParser } from './output-parser.js';
+import { buildClaudeArgs } from './claude-args.js';
 import { logger } from '../logger.js';
 
 /**
@@ -74,12 +75,9 @@ export class PTYManager {
 
     const claudePath = resolveClaudePath(this.options.claudePath || 'claude');
     // A2：去掉 --dangerously-skip-permissions（default 模式，PermissionRequest hook 可触发）
-    // ApprovalGate（hub 端）对非 AskUserQuestion 工具自动 allow，行为等效 bypass
+    // 保留 -c/--resume（同一会话），默认补 --permission-mode manual（A2 ask-first）
     const baseArgs: string[] = [];
-    const extraArgs = (this.options.extraArgs || []).filter(
-      a => a !== '--dangerously-skip-permissions'
-    );
-    const args = [...baseArgs, ...extraArgs];
+    const args = [...baseArgs, ...buildClaudeArgs(this.options.extraArgs || [])];
 
     const cols = this.options.cols || 120;
     const rows = this.options.rows || 40;
