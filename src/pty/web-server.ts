@@ -204,7 +204,9 @@ export class WebServer {
   };
 
   private setupRoutes(): void {
-    this.app.use(express.json({ limit: '2mb' }));
+    // Hook 载荷可能含 last_assistant_message，单独放宽；其余路由保持小上限
+    this.app.use('/api/hook', express.json({ limit: '2mb' }));
+    this.app.use(express.json({ limit: '64kb' }));
 
     // ── 认证路由（公开） ──
 

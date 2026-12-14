@@ -24,9 +24,18 @@ describe('sanitizeFeishuMarkdown', () => {
     expect(sanitizeFeishuMarkdown(input)).toBe(input);
   });
 
-  it('行内代码保持原样', () => {
-    const input = '示例 `<at id=all></at>` 保持代码';
-    expect(sanitizeFeishuMarkdown(input)).toBe(input);
+  it('行内代码中的控制标签也会被转义（避免解析差异）', () => {
+    const input = '示例 `<at id=all></at>` 与 `a\\`<at id=all></at>` 结束';
+    const out = sanitizeFeishuMarkdown(input);
+    expect(out).not.toContain('<at');
+    expect(out).toContain('&lt;at');
+  });
+
+  it('跨行行内代码也不会漏掉标签', () => {
+    const input = '`<at id=all>\n</at>`';
+    const out = sanitizeFeishuMarkdown(input);
+    expect(out).not.toContain('<at');
+    expect(out).toContain('&lt;at');
   });
 
   it('图片丢弃外链，只保留 alt', () => {

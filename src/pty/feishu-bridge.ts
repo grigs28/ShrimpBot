@@ -500,9 +500,11 @@ export class FeishuBridge {
       // cwd 已在 SDKSession 构造时设定，此处不再传入（SDKSessionOptions 无 cwd 字段）
       const events = this.sdkSession.start(text, {
         permissionMode: 'default',
+        // SDK 模式尚未接入 A2/ApprovalGate：安全起见 fail-closed，避免无条件允许工具
+        // TODO: 接入 ApprovalGate 飞书交互卡片后再放开
         onApproval: async (req: ApprovalRequest): Promise<PermissionResult> => {
-          logger.info(this.tag, `审批请求: ${req.toolName} ${JSON.stringify(req.input).slice(0, 100)}`);
-          return { behavior: 'allow' };
+          logger.warn(this.tag, `SDK 审批未接入，默认拒绝: ${req.toolName}`);
+          return { behavior: 'deny', message: 'SDK 模式未接入审批，请改用 PTY 模式' };
         },
       });
 

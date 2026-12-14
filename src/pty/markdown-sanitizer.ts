@@ -6,14 +6,14 @@
  * 提示注入影响），直接渲染可能导致 @所有人、伪造链接或外链图片。
  *
  * 策略（保守，避免正则解析差异）：
- * - 只把严格识别的代码围栏 / 行内代码当作代码，保持原样；
- * - 代码外所有 `&` 与 `<` 一律转义，任何 HTML/飞书标签都按字面显示；
+ * - 只把严格识别的**围栏代码块**当作代码，保持原样；
+ * - 围栏外（包括行内代码）所有 `&` 与 `<` 一律转义，任何 HTML/飞书标签都按字面显示。
+ *   行内代码不再豁免：手写反引号分隔符与渲染器存在解析差异，直接转义更安全。
  * - 中和参考式链接定义，防止 `[text][ref]` 绕过链接检查；
  * - 图片丢弃外链，只保留 alt 文本；链接只保留 http/https。
  */
 
 const MAX_SANITIZE_BYTES = 2 * 1024 * 1024;
-const MAX_INLINE_CODE_SEARCH = 8192;
 
 const FENCE_OPEN = /^( {0,3})(`{3,}|~{3,})(.*)$/;
 const FENCE_CLOSE = /^ {0,3}(`{3,}|~{3,})\s*$/;
@@ -28,68 +28,6 @@ function capByCodePoints(text: string, maxBytes: number): string {
     bytes += size;
   }
   return out;
-}
-
-function countRun(text: string, start: number, ch: string): number {
-  let length = 0;
-  while (start + length < text.length && text[start + length] === ch) length++;
-  return length;
-}
-
-function isEscaped(text: string, index: number): boolean {
-  let backslashes = 0;
-  for (let i = index - 1; i >= 0 && text[i] === '\\'; i--) backslashes++;
-  return backslashes % 2 === 1;
-}
-
-function findClosingRun(text: string, start: number, ch: string, length: number): number {
-  const limit = Math.min(text.length, start + MAX_INLINE_CODE_SEARCH);
-  let i = start;
-  while (i < limit) {
-    if (text[i] === '\\') {
-      i += 2;
-      continue;
-    }
-    if (text[i] === ch) {
-      const run = countRun(text, i, ch);
-      if (run === length && !isEscaped(text, i)) return i;
-      i += run;
-      continue;
-    }
-    i++;
-  }
-  return -1;
-}
-
-/** 按行内代码切分；只有严格配对的反引号 run 才算代码。 */
-function splitInlineCode(line: string): Array<{ text: string; code: boolean }> {
-  const segments: Array<{ text: string; code: boolean }> = [];
-  let i = 0;
-  let textStart = 0;
-
-  while (i < line.length) {
-    if (line[i] === '\\') {
-      i += 2;
-      continue;
-    }
-    if (line[i] === '`') {
-      const run = countRun(line, i, '`');
-      const close = findClosingRun(line, i + run, '`', run);
-      if (close !== -1) {
-        if (i > textStart) segments.push({ text: line.slice(textStart, i), code: false });
-        segments.push({ text: line.slice(i, close + run), code: true });
-        i = close + run;
-        textStart = i;
-        continue;
-      }
-      i += run;
-      continue;
-    }
-    i++;
-  }
-
-  if (textStart < line.length) segments.push({ text: line.slice(textStart), code: false });
-  return segments;
 }
 
 function sanitizeText(text: string): string {
@@ -111,12 +49,6 @@ function sanitizeText(text: string): string {
   return out;
 }
 
-function sanitizeInline(line: string): string {
-  return splitInlineCode(line)
-    .map(segment => (segment.code ? segment.text : sanitizeText(segment.text)))
-    .join('');
-}
-
 export function sanitizeFeishuMarkdown(content: string): string {
   if (Buffer.byteLength(content, 'utf8') > MAX_SANITIZE_BYTES) {
     content = `${capByCodePoints(content, MAX_SANITIZE_BYTES)}\n\n（内容超过 2MB，已截断）`;
@@ -133,7 +65,7 @@ export function sanitizeFeishuMarkdown(content: string): string {
         out.push(line);
         fence = null;
       } else {
-        // 代码体保持原样
+        // 围栏代码体保持原样（Feishu 按代码渲染；若渲染器不隔离 HTML 需另行处理）
         out.push(line);
       }
       continue;
@@ -154,7 +86,8 @@ export function sanitizeFeishuMarkdown(content: string): string {
       }
     }
 
-    out.push(sanitizeInline(line));
+    // 行内代码也按普通文本净化，避免反引号解析差异
+    out.push(sanitizeText(line));
   }
 
   return out.join('\n');
