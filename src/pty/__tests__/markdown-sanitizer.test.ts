@@ -19,9 +19,12 @@ describe('sanitizeFeishuMarkdown', () => {
     }
   });
 
-  it('代码围栏内保持原样', () => {
-    const input = '```html\n<at id=all></at>\n<person id=ou_x></person>\n```';
-    expect(sanitizeFeishuMarkdown(input)).toBe(input);
+  it('围栏代码体保留普通代码，但转义危险控制标签', () => {
+    const input = '```html\n<at id=all></at>\n<div>a < b</div>\n```';
+    const out = sanitizeFeishuMarkdown(input);
+    expect(out).not.toContain('<at');
+    expect(out).toContain('&lt;at');
+    expect(out).toContain('<div>a < b</div>');
   });
 
   it('行内代码中的控制标签也会被转义（避免解析差异）', () => {

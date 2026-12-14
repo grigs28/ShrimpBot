@@ -18,6 +18,15 @@ const MAX_SANITIZE_BYTES = 2 * 1024 * 1024;
 const FENCE_OPEN = /^( {0,3})(`{3,}|~{3,})(.*)$/;
 const FENCE_CLOSE = /^ {0,3}(`{3,}|~{3,})\s*$/;
 
+const DANGEROUS_TAGS = 'at|person|a|link|font|text_tag|number_tag|raw|audio|img|iframe|script|style';
+const OPEN_TAG = new RegExp(`<(${DANGEROUS_TAGS})\\b`, 'gi');
+const CLOSE_TAG = new RegExp(`</(${DANGEROUS_TAGS})>`, 'gi');
+
+/** 围栏代码体：保留普通代码（<div>、a < b），只转义飞书控制标签。 */
+function sanitizeFenceLine(line: string): string {
+  return line.replace(OPEN_TAG, '&lt;$1').replace(CLOSE_TAG, '&lt;/$1>');
+}
+
 function capByCodePoints(text: string, maxBytes: number): string {
   let out = '';
   let bytes = 0;
@@ -65,8 +74,8 @@ export function sanitizeFeishuMarkdown(content: string): string {
         out.push(line);
         fence = null;
       } else {
-        // 围栏代码体保持原样（Feishu 按代码渲染；若渲染器不隔离 HTML 需另行处理）
-        out.push(line);
+        // 围栏代码体保留普通代码，但危险控制标签仍转义，防止代码块成为旁路
+        out.push(sanitizeFenceLine(line));
       }
       continue;
     }

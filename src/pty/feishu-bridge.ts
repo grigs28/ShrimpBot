@@ -1162,17 +1162,18 @@ export class FeishuBridge {
     });
   }
 
-  /** 实际发送 post+md 富文本 */
+  /** 实际发送 post+md 富文本（统一净化，覆盖卡片超限/失败降级路径） */
   private async doSendPostMd(chatId: string, text: string): Promise<void> {
+    const safe = sanitizeFeishuMarkdown(text);
     const maxBytes = 30 * 1024;
     const encoder = new TextEncoder();
 
-    if (encoder.encode(text).length > maxBytes) {
-      for (const chunk of this.splitText(text, maxBytes)) {
+    if (encoder.encode(safe).length > maxBytes) {
+      for (const chunk of this.splitText(safe, maxBytes)) {
         await this.doSendPostMdSingle(chatId, chunk);
       }
     } else {
-      await this.doSendPostMdSingle(chatId, text);
+      await this.doSendPostMdSingle(chatId, safe);
     }
   }
 

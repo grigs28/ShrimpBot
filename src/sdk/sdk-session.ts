@@ -145,6 +145,9 @@ export class SDKSession {
       permissionMode: options.permissionMode ?? 'default',
       maxTurns: options.maxTurns ?? 50,
       disallowedTools: [...HIGH_RISK_TOOLS],
+      // SDK 尚未接入 A2/ApprovalGate：不加载文件系统 settings/hooks，
+      // 避免项目里的 PermissionRequest hook 绕过 canUseTool 的 fail-closed deny
+      settingSources: [],
       canUseTool,
       abortController,
     };
