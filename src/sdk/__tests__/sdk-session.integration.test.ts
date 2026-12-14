@@ -1,11 +1,22 @@
 import { describe, it, expect, beforeAll } from 'vitest';
 import { mkdirSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { SDKSession } from '../sdk-session.js';
 import { FeishuCardRenderer } from '../feishu-card-renderer.js';
 
-// 集成测试需真实的认证环境，不可用时跳过
+// SDK 沙箱是 fail-closed：没有 bwrap 时 SDK query 会直接失败，集成测试跳过
+function hasBwrap(): boolean {
+  try {
+    execFileSync('bwrap', ['--version'], { stdio: 'ignore' });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// 集成测试需真实认证环境 + bwrap，不可用时跳过
 const hasAuth = !!process.env.ANTHROPIC_AUTH_TOKEN || !!process.env.ANTHROPIC_BASE_URL;
-const describeIf = hasAuth ? describe : describe.skip;
+const describeIf = hasAuth && hasBwrap() ? describe : describe.skip;
 
 describeIf('SDKSession 集成测试', () => {
   const sandbox = '/tmp/sdk-integration-test';

@@ -175,10 +175,13 @@ export class SDKSession {
         },
       },
       // 统一文件层边界：sandbox denyRead/denyWrite 覆盖 Grep/Glob/Read/Bash 等
-      // 解析后的文件路径；permission deny 规则作为第二层。
+      // 解析后的文件路径；fail-closed：沙箱不可用即失败，禁止非沙箱命令，
+      // Bash 仍走 ask/canUseTool（当前 onApproval 默认 deny）。
       sandbox: {
         enabled: true,
-        failIfUnavailable: false,
+        failIfUnavailable: true,
+        allowUnsandboxedCommands: false,
+        autoAllowBashIfSandboxed: false,
         filesystem: {
           denyRead: [...SENSITIVE_PATHS],
           denyWrite: [...SENSITIVE_PATHS],
