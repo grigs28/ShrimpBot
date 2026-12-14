@@ -103,8 +103,8 @@ function tokenize(content: string): Segment[] {
     const fenceMatch = FENCE_START.exec(line);
 
     if (fenceMatch) {
-      const marker = fenceMatch[1]!;
-      const lang = (fenceMatch[2] ?? '').trim();
+      const marker = capUtf8(fenceMatch[1]!, MAX_FENCE_MARKER_BYTES);
+      const lang = capUtf8((fenceMatch[2] ?? '').trim(), MAX_FENCE_LANG_BYTES);
       const body: string[] = [];
       let closed = false;
       i++;
