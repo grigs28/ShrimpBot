@@ -13,7 +13,7 @@ import type { SDKBridgeEvent, ApprovalRequest, PermissionResult } from '../sdk/s
 import { ReadyGate, deliverWhenReady } from './readiness-gate.js';
 import { RoundState } from './round-state.js';
 import { cardTagPrefix } from './card-tag.js';
-import { buildCard2, buildCardChunks, splitMarkdownTables } from './card-builder.js';
+import { buildCard2, buildCardChunks, paginateMarkdown, splitMarkdownTables } from './card-builder.js';
 import { sanitizeFeishuMarkdown } from './markdown-sanitizer.js';
 
 export interface BridgeConfig {
@@ -1162,18 +1162,12 @@ export class FeishuBridge {
     });
   }
 
-  /** 实际发送 post+md 富文本（统一净化，覆盖卡片超限/失败降级路径） */
+  /** 实际发送 post+md 富文本（统一净化；用围栏感知分页，避免跨消息丢代码块上下文） */
   private async doSendPostMd(chatId: string, text: string): Promise<void> {
     const safe = sanitizeFeishuMarkdown(text);
     const maxBytes = 30 * 1024;
-    const encoder = new TextEncoder();
-
-    if (encoder.encode(safe).length > maxBytes) {
-      for (const chunk of this.splitText(safe, maxBytes)) {
-        await this.doSendPostMdSingle(chatId, chunk);
-      }
-    } else {
-      await this.doSendPostMdSingle(chatId, safe);
+    for (const chunk of paginateMarkdown(safe, maxBytes)) {
+      await this.doSendPostMdSingle(chatId, chunk);
     }
   }
 
@@ -1196,22 +1190,6 @@ export class FeishuBridge {
         await this.doSendRawText(chatId, text);
       }
     }
-  }
-
-  private splitText(text: string, maxBytes: number): string[] {
-    const encoder = new TextEncoder();
-    const lines = text.split('\n');
-    const chunks: string[] = [];
-    let current = '';
-    for (const line of lines) {
-      const test = current ? `${current}\n${line}` : line;
-      if (encoder.encode(test).length > maxBytes * 0.9) {
-        if (current) chunks.push(current);
-        current = line;
-      } else { current = test; }
-    }
-    if (current) chunks.push(current);
-    return chunks;
   }
 
   // ========== Hook 事件处理 ==========

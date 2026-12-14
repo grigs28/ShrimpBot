@@ -34,6 +34,21 @@ const HIGH_RISK_TOOLS: readonly string[] = [
   'Bash(docker run *)',
 ];
 
+/** settingSources: [] 会丢弃用户/项目 deny 规则；这里显式保留敏感路径拒绝。 */
+const SENSITIVE_PATH_DENY: readonly string[] = [
+  'Read(./.env)',
+  'Read(**/.env*)',
+  'Read(~/.ssh/**)',
+  'Read(~/.aws/**)',
+  'Read(**/credentials*)',
+  'Write(./.env)',
+  'Write(**/.env*)',
+  'Write(~/.ssh/**)',
+  'Edit(./.env)',
+  'Edit(**/.env*)',
+  'Edit(~/.ssh/**)',
+];
+
 export interface SDKSessionOptions {
   /** 模型 ID（省略时用 SDK 默认） */
   model?: string;
@@ -148,6 +163,13 @@ export class SDKSession {
       // SDK 尚未接入 A2/ApprovalGate：不加载文件系统 settings/hooks，
       // 避免项目里的 PermissionRequest hook 绕过 canUseTool 的 fail-closed deny
       settingSources: [],
+      // 隔离 settings 后，用 policy 层显式保留敏感路径 deny 与副作用工具 ask
+      managedSettings: {
+        permissions: {
+          deny: [...SENSITIVE_PATH_DENY],
+          ask: ['Bash(*)', 'Write(*)', 'Edit(*)', 'MultiEdit(*)', 'NotebookEdit(*)'],
+        },
+      },
       canUseTool,
       abortController,
     };

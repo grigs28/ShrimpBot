@@ -21,10 +21,15 @@ const FENCE_CLOSE = /^ {0,3}(`{3,}|~{3,})\s*$/;
 const DANGEROUS_TAGS = 'at|person|a|link|font|text_tag|number_tag|raw|audio|img|iframe|script|style';
 const OPEN_TAG = new RegExp(`<(${DANGEROUS_TAGS})\\b`, 'gi');
 const CLOSE_TAG = new RegExp(`</(${DANGEROUS_TAGS})>`, 'gi');
+const ENTITY = /&(#\d+|#x[0-9a-f]+|[a-z][a-z0-9]+);/gi;
 
-/** 围栏代码体：保留普通代码（<div>、a < b），只转义飞书控制标签。 */
+/** 围栏代码体：保留普通代码（<div>、a < b），但中和实体/控制标签/图片语法。 */
 function sanitizeFenceLine(line: string): string {
-  return line.replace(OPEN_TAG, '&lt;$1').replace(CLOSE_TAG, '&lt;/$1>');
+  let out = line.replace(ENTITY, '&amp;$1;');
+  out = out.replace(OPEN_TAG, '&lt;$1').replace(CLOSE_TAG, '&lt;/$1>');
+  // 代码块内不加载图片；反斜杠转义后即使渲染器解析 Markdown 也不会成为图片
+  out = out.replace(/!\[/g, '!\\[');
+  return out;
 }
 
 function capByCodePoints(text: string, maxBytes: number): string {

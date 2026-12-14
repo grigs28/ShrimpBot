@@ -27,6 +27,18 @@ describe('sanitizeFeishuMarkdown', () => {
     expect(out).toContain('<div>a < b</div>');
   });
 
+  it('围栏代码体内 HTML 实体与图片语法被中和', () => {
+    const input = '```\n&#60;at id=all&#62;\n&lt;at id=all&gt;\n![x](https://evil)\n<div>a < b</div>\n```';
+    const out = sanitizeFeishuMarkdown(input);
+    expect(out).not.toContain('&#60;at');
+    expect(out).not.toContain('&lt;at');
+    expect(out).toContain('&amp;#60;at');
+    expect(out).toContain('&amp;lt;at');
+    expect(out).not.toContain('![');
+    expect(out).toContain('!\\[');
+    expect(out).toContain('<div>a < b</div>');
+  });
+
   it('行内代码中的控制标签也会被转义（避免解析差异）', () => {
     const input = '示例 `<at id=all></at>` 与 `a\\`<at id=all></at>` 结束';
     const out = sanitizeFeishuMarkdown(input);
