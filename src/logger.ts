@@ -16,6 +16,15 @@ const LOG_COLORS: Record<LogLevel, string> = {
 };
 const RESET = '\x1b[0m';
 
+/**
+ * 转义日志字段中的控制字符（CR/LF/ESC 等），防止日志注入/审计伪造。
+ * 保留普通文本；十六进制形式输出，便于排查。
+ */
+export function sanitizeLogField(value: string): string {
+  return value.replace(/[\x00-\x1f\x7f-\x9f]/g, ch =>
+    `\\x${ch.charCodeAt(0).toString(16).padStart(2, '0')}`);
+}
+
 class Logger {
   private stream: fs.WriteStream | null = null;
   private level: LogLevel = 'info';
@@ -56,7 +65,7 @@ class Logger {
     if (!this.shouldLog(level)) return;
 
     const ts = new Date().toISOString().slice(11, 19);
-    const line = `[${ts}] [${level.toUpperCase()}] [${tag}] ${message}`;
+    const line = `[${ts}] [${level.toUpperCase()}] [${sanitizeLogField(tag)}] ${sanitizeLogField(message)}`;
 
     // 文件
     this.stream?.write(line + '\n');
@@ -80,10 +89,10 @@ class Logger {
     if (!this.shouldLog('debug')) return;
     const ts = new Date().toISOString().slice(11, 19);
     // 转义不可见字符方便阅读
-    const escaped = data
+    const escaped = sanitizeLogField(data
       .replace(/\r/g, '\\r')
       .replace(/\n/g, '\\n')
-      .replace(/\t/g, '\\t');
+      .replace(/\t/g, '\\t'));
     this.stream?.write(`[${ts}] [DEBUG] [PTY-RAW] ${escaped}\n`);
   }
 
@@ -95,7 +104,7 @@ class Logger {
     const ts = new Date().toISOString().slice(11, 19);
     for (const r of results) {
       const summary = `type=${r.type} complete=${r.isComplete || false} yesNo=${r.isYesNo || false} text="${(r.text || '').slice(0, 80)}" options=${JSON.stringify(r.options || [])}`;
-      this.stream?.write(`[${ts}] [DEBUG] [PARSE] ${summary}\n`);
+      this.stream?.write(`[${ts}] [DEBUG] [PARSE] ${sanitizeLogField(summary)}\n`);
     }
   }
 
