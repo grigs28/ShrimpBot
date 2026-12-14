@@ -50,4 +50,37 @@ describe('sanitizeFeishuMarkdown', () => {
     expect(out).not.toContain('<at');
     expect(out).toContain('&lt;at');
   });
+
+  it('反斜杠转义的反引号不会开启代码段', () => {
+    const input = '\\`<at id=all></at>\\`';
+    const out = sanitizeFeishuMarkdown(input);
+    expect(out).not.toContain('<at');
+    expect(out).toContain('&lt;at');
+  });
+
+  it('围栏 info string 中的控制标签也会被转义', () => {
+    const input = '```<at id=all>\ncode\n```';
+    const out = sanitizeFeishuMarkdown(input);
+    expect(out).not.toContain('<at');
+    expect(out).toContain('&lt;at');
+  });
+
+  it('info string 含同种围栏字符时不当作代码围栏', () => {
+    const input = '```foo`<at id=all>\ncode\n```';
+    const out = sanitizeFeishuMarkdown(input);
+    expect(out).not.toContain('<at');
+  });
+
+  it('参考式链接定义被中和', () => {
+    const input = '[x]: javascript:alert(1)\n\n[click][x]';
+    const out = sanitizeFeishuMarkdown(input);
+    expect(out).toContain('\\[x\\]:');
+    expect(out).not.toMatch(/(^|\n)\[x\]:/);
+  });
+
+  it('HTML 实体不会绕过标签过滤', () => {
+    const out = sanitizeFeishuMarkdown('&lt;at id=all&gt;');
+    expect(out).not.toContain('&lt;at');
+    expect(out).toContain('&amp;lt;at');
+  });
 });
