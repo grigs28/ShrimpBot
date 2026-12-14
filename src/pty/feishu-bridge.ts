@@ -13,6 +13,7 @@ import type { SDKBridgeEvent, ApprovalRequest, PermissionResult } from '../sdk/s
 import { ReadyGate, deliverWhenReady } from './readiness-gate.js';
 import { RoundState } from './round-state.js';
 import { cardTagPrefix } from './card-tag.js';
+import { buildCard2, splitMarkdownTables } from './card-builder.js';
 
 export interface BridgeConfig {
   feishuAppId: string;
@@ -1085,128 +1086,10 @@ export class FeishuBridge {
     }
   }
 
-  /** 构建飞书 interactive 卡片 JSON
-   *  自动检测 markdown 表格并转为飞书原生 table 组件
-   */
+  /** 构建飞书 Card JSON 2.0（[目录名] 前缀在此统一拼接） */
   private buildCard(color: string, title: string, content: string): Record<string, unknown> {
-    const card: Record<string, unknown> = {
-      config: { wide_screen_mode: true },
-      header: {
-        template: color,
-        // [目录名] 前缀标识项目（如 "[loging] 🟢 完成"），空前缀时标题原样
-        title: { content: this.cardTag + title, tag: 'plain_text' },
-      },
-      elements: [] as Record<string, unknown>[],
-    };
-    const elements = card.elements as Record<string, unknown>[];
-
-    if (!content) return card;
-
-    // 尝试提取 markdown 表格并转为飞书原生 table 组件
-    const parts = this.splitTableContent(content);
-    for (const part of parts) {
-      if (part.type === 'table') {
-        elements.push(part.tableJson!);
-      } else {
-        const text = part.text.trim();
-        if (text) elements.push({ tag: 'markdown', content: text });
-      }
-    }
-
-    return card;
-  }
-
-  /** 将内容拆分为 text 段和 table 段 */
-  private splitTableContent(content: string): Array<{ type: 'text'; text: string } | { type: 'table'; tableJson: Record<string, unknown> }> {
-    const lines = content.split('\n');
-    const result: Array<{ type: 'text'; text: string } | { type: 'table'; tableJson: Record<string, unknown> }> = [];
-    let textBuffer: string[] = [];
-
-    const flushText = () => {
-      if (textBuffer.length > 0) {
-        result.push({ type: 'text', text: textBuffer.join('\n') });
-        textBuffer = [];
-      }
-    };
-
-    // 检测 markdown 表格：| ... | 格式，紧跟 | --- | 分隔行
-    const MD_TABLE_ROW = /^\s*\|.*\|\s*$/;
-    const MD_TABLE_SEP = /^\s*\|[\s\-:]+\|/;
-
-    let i = 0;
-    while (i < lines.length) {
-      // 找表头行
-      if (MD_TABLE_ROW.test(lines[i]!) && i + 1 < lines.length && MD_TABLE_SEP.test(lines[i + 1]!)) {
-        const headerLine = lines[i]!.trim();
-        i += 2; // 跳过表头和分隔行
-
-        // 收集数据行
-        const dataLines: string[] = [];
-        while (i < lines.length && MD_TABLE_ROW.test(lines[i]!)) {
-          dataLines.push(lines[i]!.trim());
-          i++;
-        }
-
-        // 解析表格
-        const tableJson = this.parseMdTable(headerLine, dataLines);
-        if (tableJson) {
-          flushText();
-          result.push({ type: 'table', tableJson });
-          continue;
-        }
-        // 解析失败，当作普通文本
-        textBuffer.push(headerLine);
-      }
-
-      textBuffer.push(lines[i]!);
-      i++;
-    }
-
-    flushText();
-    return result;
-  }
-
-  /** 解析 markdown 表格为飞书 table 组件 JSON */
-  private parseMdTable(headerLine: string, dataLines: string[]): Record<string, unknown> | null {
-    const parseCells = (line: string): string[] =>
-      line.split('|').map(c => c.trim()).filter(Boolean);
-
-    const headers = parseCells(headerLine);
-    if (headers.length < 2) return null;
-
-    // 列定义：用下标作为 name
-    const columns = headers.map((h, idx) => ({
-      name: `col_${idx}`,
-      display_name: h,
-      data_type: 'text' as string,
-      width: 'auto' as string,
-    }));
-
-    // 行数据
-    const rows = dataLines.map(line => {
-      const cells = parseCells(line);
-      const row: Record<string, string> = {};
-      columns.forEach((_, idx) => {
-        row[`col_${idx}`] = cells[idx] || '';
-      });
-      return row;
-    });
-
-    if (rows.length === 0) return null;
-
-    return {
-      tag: 'table',
-      page_size: Math.min(rows.length, 5),
-      row_height: 'low',
-      header_style: {
-        text_align: 'left',
-        text_size: 'normal',
-        background_style: 'grey',
-        bold: true,
-      },
-      columns,
-      rows,
-    };
+    const parts = content ? splitMarkdownTables(content, 4) : [];
+    return buildCard2(color, this.cardTag + title, parts);
   }
 
   /**
@@ -1373,9 +1256,6 @@ export class FeishuBridge {
             const bufferText = this.pty.getBufferText().trim();
             const content = hookMsg || bufferText;
             logger.info(this.tag, `Hook Stop (进度): ${content.length}字 (hook=${hookMsg.length}, buffer=${bufferText.length})`);
-            if (content.trim() && this.currentCardId) {
-              this.patchCard('blue', '🔄 处理中', content, true);
-            }
           }, 3000);
           // 兜底：如果 ❯ 一直没来，8s 后自动完成
           if (this.completionTimer) clearTimeout(this.completionTimer);
@@ -1409,20 +1289,13 @@ export class FeishuBridge {
         break;
       }
       case 'PostToolUse': {
-        const toolName = event.tool_name || 'unknown';
-        // 只通知关键工具，减少噪音
-        const importantTools = ['Bash', 'Write', 'Edit', 'MultiEdit', 'NotebookEdit'];
-        if (importantTools.some(t => toolName.toLowerCase().includes(t.toLowerCase()))) {
-          const input = event.tool_input ? JSON.stringify(event.tool_input).slice(0, 200) : '';
-          const content = input || `工具 ${toolName} 执行成功`;
-          this.patchCard('blue', '🔄 处理中', `✅ ${toolName}: ${content}`, true);
-        }
+        // 普通工具过程不再更新飞书卡片，只写日志
+        logger.debug(this.tag, `工具完成: ${event.tool_name || 'unknown'}`);
         break;
       }
       case 'SubagentStop': {
-        const agentId = event.agent_id || '';
-        const content = agentId ? `子代理 ${agentId.slice(0, 8)} 已完成` : '子代理已完成';
-        this.patchCard('blue', '🔄 处理中', content, true);
+        // 子代理过程不再更新飞书卡片
+        logger.debug(this.tag, `子代理完成: ${event.agent_id || 'unknown'}`);
         break;
       }
     }
