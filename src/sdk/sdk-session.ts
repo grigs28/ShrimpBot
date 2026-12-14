@@ -35,27 +35,22 @@ const HIGH_RISK_TOOLS: readonly string[] = [
 ];
 
 /** settingSources: [] 会丢弃用户/项目 deny 规则；这里显式保留敏感路径拒绝。 */
+const SENSITIVE_PATHS = [
+  './.env',
+  '**/.env*',
+  '~/.ssh/**',
+  '~/.aws/**',
+  '~/.docker/**',
+  '**/credentials*',
+] as const;
+
+const READ_TOOLS = ['Read', 'Grep'] as const;
+const WRITE_TOOLS = ['Write', 'Edit', 'MultiEdit', 'NotebookEdit'] as const;
+
+/** 从同一路径清单派生，避免 Read/Write/Grep 等工具之间的覆盖漂移。 */
 const SENSITIVE_PATH_DENY: readonly string[] = [
-  'Read(./.env)',
-  'Read(**/.env*)',
-  'Read(~/.ssh/**)',
-  'Read(~/.aws/**)',
-  'Read(**/credentials*)',
-  'Write(./.env)',
-  'Write(**/.env*)',
-  'Write(~/.ssh/**)',
-  'Edit(./.env)',
-  'Edit(**/.env*)',
-  'Edit(~/.ssh/**)',
-  'MultiEdit(./.env)',
-  'MultiEdit(**/.env*)',
-  'MultiEdit(~/.ssh/**)',
-  'NotebookEdit(./.env)',
-  'NotebookEdit(**/.env*)',
-  'NotebookEdit(~/.ssh/**)',
-  'Grep(**/.env*)',
-  'Grep(~/.ssh/**)',
-  'Grep(~/.aws/**)',
+  ...READ_TOOLS.flatMap(tool => SENSITIVE_PATHS.map(path => `${tool}(${path})`)),
+  ...WRITE_TOOLS.flatMap(tool => SENSITIVE_PATHS.map(path => `${tool}(${path})`)),
 ];
 
 export interface SDKSessionOptions {
@@ -177,6 +172,16 @@ export class SDKSession {
         permissions: {
           deny: [...SENSITIVE_PATH_DENY],
           ask: ['Bash(*)', 'Write(*)', 'Edit(*)', 'MultiEdit(*)', 'NotebookEdit(*)'],
+        },
+      },
+      // 统一文件层边界：sandbox denyRead/denyWrite 覆盖 Grep/Glob/Read/Bash 等
+      // 解析后的文件路径；permission deny 规则作为第二层。
+      sandbox: {
+        enabled: true,
+        failIfUnavailable: false,
+        filesystem: {
+          denyRead: [...SENSITIVE_PATHS],
+          denyWrite: [...SENSITIVE_PATHS],
         },
       },
       canUseTool,
