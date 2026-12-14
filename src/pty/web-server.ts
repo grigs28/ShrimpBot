@@ -303,8 +303,12 @@ export class WebServer {
     this.app.post('/api/hook/approval', async (req, res) => {
       const toolName = req.body?.tool_name as string;
       const toolInput = req.body?.tool_input || {};
-      const toolUseId = req.body?.tool_use_id as string;
+      // PermissionRequest hook 不提供 tool_use_id；必须生成唯一 ID，
+      // 否则 pendingApprovals/pendingQuestions 共用 undefined，审批回复会被忽略并挂起。
+      const rawToolUseId = (req.body?.tool_use_id || req.body?.toolUseId) as string | undefined;
+      const toolUseId = rawToolUseId || `ask_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
       const botName = (req.query.bot as string) || '';
+      logger.info(this.tag, `审批请求: tool=${toolName || 'unknown'}, toolUseId=${toolUseId}, keys=[${Object.keys(req.body || {}).join(',')}]`);
       const verdict = classify(toolName, toolInput);
 
       if (verdict === 'allow') {
