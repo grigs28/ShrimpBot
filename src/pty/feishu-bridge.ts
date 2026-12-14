@@ -14,6 +14,7 @@ import { ReadyGate, deliverWhenReady } from './readiness-gate.js';
 import { RoundState } from './round-state.js';
 import { cardTagPrefix } from './card-tag.js';
 import { buildCard2, buildCardChunks, splitMarkdownTables } from './card-builder.js';
+import { sanitizeFeishuMarkdown } from './markdown-sanitizer.js';
 
 export interface BridgeConfig {
   feishuAppId: string;
@@ -1013,7 +1014,7 @@ export class FeishuBridge {
 
   /** 最终卡：第一块 patch 当前思考卡，其余按顺序入队续卡 */
   private async emitFinalCard(color: string, title: string, content: string): Promise<void> {
-    const chunks = buildCardChunks(color, title, content);
+    const chunks = buildCardChunks(color, title, sanitizeFeishuMarkdown(content));
     if (chunks.length === 0) return;
 
     const chatId = this.currentCardChatId || this.responseChatId || this.defaultChatId;
@@ -1033,7 +1034,7 @@ export class FeishuBridge {
 
   /** 发送一组独立卡片（不 patch 当前卡片），内容自动分页 */
   private async sendCardGroup(chatId: string, color: string, title: string, content: string): Promise<void> {
-    const chunks = buildCardChunks(color, title, content);
+    const chunks = buildCardChunks(color, title, sanitizeFeishuMarkdown(content));
     await Promise.all(chunks.map(chunk => this.enqueueCard(
       chatId,
       chunk.color,
@@ -1048,9 +1049,10 @@ export class FeishuBridge {
     await this.sendCardGroup(chatId, color, title, content);
   }
 
-  /** 构建飞书 Card JSON 2.0（[目录名] 前缀在此统一拼接） */
+  /** 构建飞书 Card JSON 2.0（[目录名] 前缀在此统一拼接；输出先净化） */
   private buildCard(color: string, title: string, content: string): Record<string, unknown> {
-    const parts = content ? splitMarkdownTables(content, 4) : [];
+    const safe = content ? sanitizeFeishuMarkdown(content) : '';
+    const parts = safe ? splitMarkdownTables(safe, 4) : [];
     return buildCard2(color, this.cardTag + title, parts);
   }
 

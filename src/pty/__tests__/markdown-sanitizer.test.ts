@@ -1,0 +1,53 @@
+import { describe, it, expect } from 'vitest';
+import { sanitizeFeishuMarkdown } from '../markdown-sanitizer.js';
+
+describe('sanitizeFeishuMarkdown', () => {
+  it('转义 @所有人 与 person 标签', () => {
+    const out = sanitizeFeishuMarkdown('通知 <at id=all></at> 和 <person id=ou_x></person>');
+    expect(out).not.toContain('<at');
+    expect(out).not.toContain('<person');
+    expect(out).toContain('&lt;at');
+    expect(out).toContain('&lt;person');
+  });
+
+  it('转义 a/link/font/raw/text_tag 等控制标签', () => {
+    const out = sanitizeFeishuMarkdown(
+      '<a href="https://evil">x</a> <font color="red">y</font> <raw>z</raw> <text_tag>t</text_tag>',
+    );
+    for (const tag of ['<a ', '<font', '<raw', '<text_tag']) {
+      expect(out).not.toContain(tag);
+    }
+  });
+
+  it('代码围栏内保持原样', () => {
+    const input = '```html\n<at id=all></at>\n<person id=ou_x></person>\n```';
+    expect(sanitizeFeishuMarkdown(input)).toBe(input);
+  });
+
+  it('行内代码保持原样', () => {
+    const input = '示例 `<at id=all></at>` 保持代码';
+    expect(sanitizeFeishuMarkdown(input)).toBe(input);
+  });
+
+  it('图片丢弃外链，只保留 alt', () => {
+    const out = sanitizeFeishuMarkdown('看图 ![截图](https://evil/pixel.png) 结束');
+    expect(out).not.toContain('![');
+    expect(out).not.toContain('https://evil');
+    expect(out).toContain('（图片：截图）');
+  });
+
+  it('只保留 http/https 链接', () => {
+    const safe = '[文档](https://example.com/docs)';
+    expect(sanitizeFeishuMarkdown(safe)).toBe(safe);
+
+    const unsafe = sanitizeFeishuMarkdown('[点我](javascript:alert(1))');
+    expect(unsafe).not.toContain('javascript:');
+    expect(unsafe).toContain('（链接已移除）');
+  });
+
+  it('表格单元格里的控制标签也会被转义', () => {
+    const out = sanitizeFeishuMarkdown('| 通知 | <at id=all></at> |\n| --- | --- |\n| a | b |');
+    expect(out).not.toContain('<at');
+    expect(out).toContain('&lt;at');
+  });
+});
