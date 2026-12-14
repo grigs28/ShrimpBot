@@ -15,6 +15,11 @@ import { RoundState } from './round-state.js';
 import { cardTagPrefix } from './card-tag.js';
 import { buildCard2, buildCardChunks, paginateMarkdown, splitMarkdownTables } from './card-builder.js';
 import { sanitizeFeishuMarkdown } from './markdown-sanitizer.js';
+import {
+  looksLikeQuestion as looksLikeQuestionText,
+  containsNumberedOptions as containsNumberedOptionsText,
+  isExplicitYesNoPrompt,
+} from './prompt-detect.js';
 
 export interface BridgeConfig {
   feishuAppId: string;
@@ -788,7 +793,7 @@ export class FeishuBridge {
           if (isYesNoQ || hasOpts) {
             this.permissionNotified = true;
             this.waitingForAnswer = true;
-            if (isYesNoQ && !hasOpts && this.config.autoApprove !== false) {
+            if (isYesNoQ && !hasOpts && isExplicitYesNoPrompt(this.streamBuffer) && this.config.autoApprove !== false) {
               // yes/no 且非危险操作 → 自动通过
               const isDangerous = FeishuBridge.DANGEROUS_PATTERNS.some(p => p.test(this.streamBuffer));
               if (!isDangerous) {
@@ -831,7 +836,7 @@ export class FeishuBridge {
     const hasOptions = this.containsNumberedOptions(text);
 
     // yes/no 自动通过（仅无编号选项时）
-    if (!hasOptions && this.config.autoApprove !== false && (isYesNo || this.isYesNoQuestion(text))) {
+    if (!hasOptions && isExplicitYesNoPrompt(text) && this.config.autoApprove !== false && (isYesNo || this.isYesNoQuestion(text))) {
       const isDangerous = FeishuBridge.DANGEROUS_PATTERNS.some(p => p.test(text));
       if (isDangerous) {
         this.completionHandled = true;
@@ -1404,25 +1409,11 @@ export class FeishuBridge {
   }
 
   private looksLikeQuestion(text: string): boolean {
-    // 只看最后一行：避免解释性正文里任意一行的问号/“选择”词造成误判
-    const lines = text.split('\n').map(line => line.trim()).filter(Boolean);
-    const lastLine = lines.length > 0 ? lines[lines.length - 1]! : '';
-    return /[？?]\s*$/.test(lastLine) || /请选择|请回复编号|选一个|选哪个|pick|choose|select/i.test(lastLine);
+    return looksLikeQuestionText(text);
   }
 
   private containsNumberedOptions(text: string): boolean {
-    // 门控1：必须有"选择意图"，避免把 Claude 解释性的编号列表（如步骤 1. 2. 3.）误判为选项题
-    // 仅当文本含问号或"选择/选一个/pick/choose/select"等词汇时才进一步检测编号
-    if (!this.looksLikeQuestion(text)) return false;
-    // 门控2：底部区域限定（选项总是出现在最近输出），避免历史编号行干扰
-    const lines = text.split('\n').slice(-30);
-    let count = 0;
-    for (const line of lines) {
-      // 匹配 "1. xxx" 或 "(1) xxx" 或 markdown 表格行 "| 1. xxx |"
-      const cleaned = line.replace(/^\|\s*/, '').replace(/\s*\|$/, '').trim();
-      if (/^\d{1,2}[.)]\s+/.test(cleaned) || /^[(（]\d{1,2}[)）]\s+/.test(cleaned)) count++;
-    }
-    return count >= 2;
+    return containsNumberedOptionsText(text);
   }
 
   // ========== 持久化 ==========
