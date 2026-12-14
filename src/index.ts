@@ -27,7 +27,6 @@ interface CliArgs {
   cwd?: string;
   chatId?: string;
   debug?: boolean;
-  clone?: boolean;
   web?: boolean;
   webServer?: boolean;
   noAuth?: boolean;
@@ -87,7 +86,9 @@ function parseArgs(): CliArgs {
     if (SBOT_FLAGS.has(arg)) {
       switch (arg) {
         case '--debug': args.debug = true; break;
-        case '--clone': args.clone = true; break;
+        case '--clone':
+          logger.warn('Main', '--clone 已废弃：飞书输出统一为卡片，该参数将被忽略');
+          break;
         case '--web': args.web = true; break;
         case '--web-server': args.webServer = true; break;
         case '--no-auth': args.noAuth = true; break;
@@ -118,7 +119,7 @@ sbot 选项:
   --cwd <目录>             Claude Code 工作目录
   --chat <chat_id>         指定飞书会话 ID
   --debug                  开启调试日志
-  --clone                  飞书与终端完全同步（多行完整显示）
+  --clone                  已废弃（飞书统一卡片，误传忽略）
   --web                    启用 Web 终端（飞书+终端+Web 三端模式）
                             仅 --web 不带飞书配置时为纯 Web 模式
   --web-server             独立 Web 服务（不启动 PTY/飞书，仅 Web UI + API）
@@ -143,7 +144,7 @@ Claude 选项（全部透传给 Claude Code CLI）:
   sbot                                 启动交互模式
   sbot init                            交互式初始化
   sbot init --app-id cli_xxx --app-secret yyy --name "小虾虾"
-  sbot --clone                         飞书完全同步模式
+  sbot -c                              续接当前目录最近的 Claude 会话
   sbot --web                           飞书+终端+Web 三端模式
   sbot --web (无飞书配置时)              纯 Web 终端模式（端口 5554）
   sbot --command "列出文件"               启动并自动执行命令
@@ -377,7 +378,6 @@ async function startBridgeMode(): Promise<void> {
     claudePath: process.env.CLAUDE_PATH,
     claudeCwd: process.env.CLAUDE_CWD || process.cwd(),
     claudeExtraArgs: extraArgs.length > 0 ? extraArgs : undefined,
-    clone: cliArgs.clone,
     webEnabled: cliArgs.web,
     webPort: parseInt(process.env.WEB_PORT || '5554', 10),
     webHost: cliArgs.webHost || process.env.WEBSERVER_HOST,

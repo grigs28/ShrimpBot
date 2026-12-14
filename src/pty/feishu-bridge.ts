@@ -25,7 +25,6 @@ export interface BridgeConfig {
   claudeCwd?: string;
   claudeExtraArgs?: string[];
   autoApprove?: boolean;
-  clone?: boolean;
   webPort?: number;
   /** 是否启用 Web 终端（默认 false） */
   webEnabled?: boolean;
@@ -111,7 +110,7 @@ export class FeishuBridge {
   private readonly STOP_HOOK_MAX_WAIT_MS = 15000; // 最长等待时间（15秒）
   private stopHookWaitStartTime = 0;
 
-  /** 非 clone 模式：当前 interactive 卡片的 messageId（用于 patch 更新） */
+  /** 当前 interactive 卡片的 messageId（用于 patch 更新） */
   private currentCardId: string | null = null;
   private currentCardChatId: string | null = null;
   /** 思考卡片轮次 ID（防止旧异步调用覆盖新轮次） */
@@ -208,23 +207,13 @@ export class FeishuBridge {
       } else if (event.type === 'error') {
         const targetChatId = this.responseChatId || this.defaultChatId;
         if (targetChatId) {
-          const msg = `🔴 PTY 崩溃恢复失败\n${event.error.message}\nBot 已停止响应，请重新启动 sbot`;
-          if (this.config.clone) {
-            this.enqueueSend(targetChatId, msg, false, 'PTY错误');
-          } else {
-            this.sendIndependentCard(targetChatId, 'red', '🔴 PTY 错误', event.error.message);
-          }
+          void this.sendIndependentCard(targetChatId, 'red', '🔴 PTY 错误', event.error.message);
         }
         logger.error(this.tag, `PTY 错误: ${event.error.message}`);
       } else if (event.type === 'exit') {
         const targetChatId = this.responseChatId || this.defaultChatId;
         if (targetChatId) {
-          const msg = `🔴 Claude 进程已退出（code=${event.code}）\nBot 正在关闭，请重新启动 sbot`;
-          if (this.config.clone) {
-            this.enqueueSend(targetChatId, msg, false, 'PTY退出');
-          } else {
-            this.sendIndependentCard(targetChatId, 'red', '🔴 进程退出', `Claude 进程已退出（code=${event.code}），请重新启动 sbot`);
-          }
+          void this.sendIndependentCard(targetChatId, 'red', '🔴 进程退出', `Claude 进程已退出（code=${event.code}），请重新启动 sbot`);
         }
         logger.info(this.tag, `Claude PTY 退出: code=${event.code}，关闭 Bridge`);
         this.stop();
@@ -503,18 +492,14 @@ export class FeishuBridge {
     this.responseChatId = targetChatId;
     this.sdkRenderer.reset();
 
-    // 思考卡片（非 clone 模式才有意义，sendThinkingCard 内部已处理卡片发送）
-    if (!this.config.clone) {
-      this.sendThinkingCard(targetChatId);
-    }
+    // 思考卡片
+    void this.sendThinkingCard(targetChatId);
 
     try {
       // cwd 已在 SDKSession 构造时设定，此处不再传入（SDKSessionOptions 无 cwd 字段）
       const events = this.sdkSession.start(text, {
         permissionMode: 'default',
-        // clone 模式不弹审批（透传），非 clone 阶段 A 直接 allow（与旧路径行为兼容）
-        // TODO: 阶段 B 接入 ApprovalGate 飞书交互卡片
-        onApproval: this.config.clone ? undefined : async (req: ApprovalRequest): Promise<PermissionResult> => {
+        onApproval: async (req: ApprovalRequest): Promise<PermissionResult> => {
           logger.info(this.tag, `审批请求: ${req.toolName} ${JSON.stringify(req.input).slice(0, 100)}`);
           return { behavior: 'allow' };
         },
@@ -542,7 +527,7 @@ export class FeishuBridge {
         } else {
           // 流式中间态（text / tool_use / tool_result）
           const shouldPatch = this.sdkRenderer!.addEvent(event);
-          if (shouldPatch && !this.config.clone) {
+          if (shouldPatch) {
             const card = this.sdkRenderer!.getIntermediate();
             this.patchCard(card.color, card.header, card.content);
           }
@@ -635,10 +620,8 @@ export class FeishuBridge {
     if (this.optionTimer) clearTimeout(this.optionTimer);
     this.claudeBusy = true;
 
-    // 非 clone 模式：发 🔵 思考中卡片
-    if (!this.config.clone) {
-      this.sendThinkingCard(event.chatId);
-    }
+    // 发 🔵 思考中卡片
+    void this.sendThinkingCard(event.chatId);
 
     void this.deliverText(text);
 
@@ -649,12 +632,7 @@ export class FeishuBridge {
         logger.warn(this.tag, '⏰ 响应超时（120s），强制解除 claudeBusy');
         const targetChatId = this.responseChatId || this.defaultChatId;
         if (targetChatId) {
-          const msg = '⏰ 响应超时（120秒），已自动解除阻塞。\n可能原因：Claude 进程卡住或回复过长。';
-          if (this.config.clone) {
-            this.enqueueSend(targetChatId, msg, false, '超时警告');
-          } else {
-            this.sendIndependentCard(targetChatId, 'yellow', '⏰ 响应超时', '已自动解除阻塞。可能原因：Claude 进程卡住或回复过长。');
-          }
+          void this.sendIndependentCard(targetChatId, 'yellow', '⏰ 响应超时', '已自动解除阻塞。可能原因：Claude 进程卡住或回复过长。');
         }
         this.processQueue();
       }
@@ -700,10 +678,8 @@ export class FeishuBridge {
 
     this.beginRound();
 
-    // 非 clone 模式发思考卡片
-    if (!this.config.clone) {
-      this.sendThinkingCard(chatId);
-    }
+    // 发思考卡片
+    void this.sendThinkingCard(chatId);
 
     this.claudeBusy = true;
 
@@ -749,9 +725,7 @@ export class FeishuBridge {
   private onExternalRoundBegin(chatId: string): void {
     logger.info(this.tag, `Hook 识别到非输入发起的新轮次（prompt_id 变化）: chatId=${chatId}`);
     this.beginRound();
-    if (!this.config.clone) {
-      this.sendThinkingCard(chatId);
-    }
+    void this.sendThinkingCard(chatId);
     this.claudeBusy = true;
     if (this.busyTimer) clearTimeout(this.busyTimer);
     this.busyTimer = setTimeout(() => {
@@ -816,11 +790,7 @@ export class FeishuBridge {
                 this.permissionNotified = false;
                 this.waitingForAnswer = false;
                 const approveMsg = `[自动通过] ${this.streamBuffer.slice(0, 200)}\n→ 已自动回复 yes`;
-                if (this.config.clone) {
-                  this.enqueueSend(targetChatId, approveMsg, true, '自动通过');
-                } else {
-                  this.patchCard('green', '🟢 自动通过', approveMsg);
-                }
+                void this.patchCard('green', '🟢 自动通过', approveMsg);
                 setTimeout(() => { if (this.pty.isRunning()) this.pty.send('yes'); }, 500);
                 return;
               }
@@ -860,11 +830,7 @@ export class FeishuBridge {
       const isDangerous = FeishuBridge.DANGEROUS_PATTERNS.some(p => p.test(text));
       if (isDangerous) {
         this.completionHandled = true;
-        if (this.config.clone) {
-          this.enqueueSend(targetChatId, `⚠️ 检测到潜在危险操作，需要手动确认：\n${text}`, true, '危险操作警告');
-        } else {
-          this.patchCard('red', '🔴 危险操作', `⚠️ 检测到潜在危险操作，需要手动确认：\n${text}`);
-        }
+        void this.patchCard('red', '🔴 危险操作', `⚠️ 检测到潜在危险操作，需要手动确认：\n${text}`);
         this.waitingForAnswer = true;
         if (!this.passthrough) {
           fs.writeSync(2, `\x1b[31m⚠️ 危险操作！请手动确认（飞书或终端输入 yes/no）：\n${text}\x1b[0m\n`);
@@ -875,11 +841,7 @@ export class FeishuBridge {
 
       const approveMsg = `[自动通过] ${text}\n→ 已自动回复 yes`;
       // 自动通过不设 completionHandled，Claude 发 yes 后继续工作，最终 ❯ 才触发 doFinalPatch
-      if (this.config.clone) {
-        this.enqueueSend(targetChatId, approveMsg, true, '自动通过');
-      } else {
-        this.patchCard('green', '🟢 自动通过', approveMsg);
-      }
+      void this.patchCard('green', '🟢 自动通过', approveMsg);
       if (!this.passthrough) {
         fs.writeSync(2, `\x1b[36m${approveMsg}\x1b[0m\n`);
       }
@@ -892,54 +854,36 @@ export class FeishuBridge {
     const fullText = text || this.streamBuffer;
     this.streamBuffer = '';
 
-    if (this.config.clone) {
-      // clone 模式：直接发新消息
+    // 检测是否是 yes/no 或编号选项，需要发飞书
+    const isYesNoQ = this.isYesNoQuestion(fullText);
+    const completionHasOptions = this.containsNumberedOptions(fullText);
+    if (isYesNoQ || completionHasOptions) {
+      // yes/no 或编号选项 → 直接发飞书卡片，等用户回复
       this.completionHandled = true;
-      if (fullText.trim()) {
-        this.enqueueSend(targetChatId, fullText, true, `完成: ${fullText.length}字`);
+      this.waitingForAnswer = true;
+      if (isYesNoQ) {
+        void this.patchCard('yellow', '🟡 需要确认', fullText);
+      } else {
+        const optionLines = fullText.split('\n')
+          .filter(l => /^\s*\d{1,2}[.)]\s+/.test(l) || /^\s*[(（]\d{1,2}[)）]\s+/.test(l))
+          .map(l => l.trim());
+        const message = `📋 请回复编号选择：\n${optionLines.join('\n')}`;
+        void this.patchCard('yellow', '🟡 请选择', message);
       }
-    } else {
-      // 非 clone 模式：检测是否是 yes/no 或编号选项，需要发飞书
-      const isYesNoQ = this.isYesNoQuestion(fullText);
-      const hasOptions = this.containsNumberedOptions(fullText);
-      if (isYesNoQ || hasOptions) {
-        // yes/no 或编号选项 → 直接发飞书卡片，等用户回复
-        this.completionHandled = true;
-        this.waitingForAnswer = true;
-        if (isYesNoQ) {
-          this.patchCard('yellow', '🟡 需要确认', fullText);
-        } else {
-          const optionLines = fullText.split('\n')
-            .filter(l => /^\s*\d{1,2}[.)]\s+/.test(l) || /^\s*[(（]\d{1,2}[)）]\s+/.test(l))
-            .map(l => l.trim());
-          const message = `📋 请回复编号选择：\n${optionLines.join('\n')}`;
-          this.patchCard('yellow', '🟡 请选择', message);
-        }
-        if (!this.passthrough) {
-          fs.writeSync(2, `\x1b[33m⏳ 等待飞书回复确认...\x1b[0m\n`);
-        }
-        return;
-      }
-      // 普通 ❯：标记 PTY 就绪，等 Stop hook 带 transcript 完成卡片
-      this.ptyReady = true;
-      this.readyGate.markReady();
-      this.fallbackPtyText = fullText;
-      logger.info(this.tag, `PTY ❯ 就绪 (${fullText.length}字), 等 Stop hook`);
-      // 如果 Stop 已经先到了（已有 transcript），立即完成
-      if (this.lastTranscriptPath && !this.completionHandled) {
-        if (this.stopHookTimer) clearTimeout(this.stopHookTimer);
-        this.doFinalPatch();
+      if (!this.passthrough) {
+        fs.writeSync(2, `\x1b[33m⏳ 等待飞书回复确认...\x1b[0m\n`);
       }
       return;
     }
-
-    // clone 模式后续：检查选项
-    if (this.looksLikeQuestion(text)) {
-      this.pendingOptions = [];
-      if (this.optionTimer) clearTimeout(this.optionTimer);
-      this.optionTimer = setTimeout(() => this.flushOptions(), 1500);
-    } else {
-      this.processQueue();
+    // 普通 ❯：标记 PTY 就绪，等 Stop hook 带 transcript 完成卡片
+    this.ptyReady = true;
+    this.readyGate.markReady();
+    this.fallbackPtyText = fullText;
+    logger.info(this.tag, `PTY ❯ 就绪 (${fullText.length}字), 等 Stop hook`);
+    // 如果 Stop 已经先到了（已有 transcript），立即完成
+    if (this.lastTranscriptPath && !this.completionHandled) {
+      if (this.stopHookTimer) clearTimeout(this.stopHookTimer);
+      this.doFinalPatch();
     }
   }
 
@@ -966,11 +910,7 @@ export class FeishuBridge {
     const optionText = options.map((opt, i) => `${i + 1}. ${opt}`).join('\n');
     const message = `📋 请回复编号选择：\n${optionText}`;
 
-    if (this.config.clone) {
-      this.enqueueSend(targetChatId, message, false, '选项列表');
-    } else {
-      this.patchCard('yellow', '🟡 等待选择', message);
-    }
+    void this.patchCard('yellow', '🟡 等待选择', message);
     if (!this.passthrough) {
       const terminal = ['', '━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━',
         '📋 Claude 提问，请回复编号（飞书或终端均可）：', optionText,
@@ -981,7 +921,7 @@ export class FeishuBridge {
 
   // ========== 发送工具方法 ==========
 
-  // ========== 非 clone 模式：Interactive 卡片 ==========
+  // ========== Interactive 卡片 ==========
 
   /** 发送 🔵 思考中卡片（用户提问时） */
   private async sendThinkingCard(chatId: string): Promise<void> {
@@ -1297,8 +1237,8 @@ export class FeishuBridge {
         if (event.transcript_path) this.lastTranscriptPath = event.transcript_path;
         if (event.last_assistant_message) this.lastAssistantMessage = event.last_assistant_message;
         logger.info(this.tag, `Hook Stop: completionHandled=${this.completionHandled}, ptyReady=${this.ptyReady}, hookMsg=${(event.last_assistant_message || '').length}字`);
-        // 非 clone 模式：Stop 驱动完成卡片
-        if (!this.config.clone && !this.completionHandled) {
+        // Stop 驱动完成卡片
+        if (!this.completionHandled) {
           // PTY 已就绪（❯ 已到）→ 立即完成（不再等 debounce）
           if (this.ptyReady && this.lastTranscriptPath) {
             if (this.stopHookTimer) clearTimeout(this.stopHookTimer);
@@ -1398,7 +1338,7 @@ export class FeishuBridge {
     return '';
   }
 
-  // ========== 文本清洗（非 clone 模式） ==========
+  // ========== 文本清洗 ==========
 
   /** 清洗 TUI 输出，转换为 Markdown 友好格式
    * 注意：OutputParser 已经把 TUI 表格转为 markdown，这里只做简单清理

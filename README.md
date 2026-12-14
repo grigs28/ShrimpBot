@@ -108,7 +108,7 @@ sbot 选项:
   --cwd <目录>             Claude Code 工作目录
   --chat <chat_id>         指定飞书会话 ID
   --debug                  开启调试日志
-  --clone                  飞书全量同步模式（所有回复都发飞书）
+  --clone                  已废弃（飞书统一卡片，误传忽略）
   --web                    启用 Web 终端
   --web-server             独立 Web 服务（不启动 PTY/飞书）
   --web-host <地址>        远程 WebServer 地址（如 192.168.0.19:5554）
@@ -124,7 +124,7 @@ Claude 选项（全部透传给 Claude Code CLI）:
 示例:
   sbot                                 全功能启动
   sbot init                            交互式初始化
-  sbot --clone                         飞书全量同步模式
+  sbot -c                              续接当前目录最近的 Claude 会话
   sbot --command "列出文件"             启动并自动执行命令
   sbot --cwd /tmp -m claude-opus       sbot + Claude 参数混用
 ```
@@ -134,11 +134,12 @@ Claude 选项（全部透传给 Claude Code CLI）:
 | 模式 | 触发 | 飞书 | 说明 |
 |------|------|------|------|
 | **bridge**（默认） | `FEISHU_MODE=bridge` 或有飞书凭证 | ✅ | 完整三端：PTY + 飞书 + Web。卡片 🔵思考→🟢完成/🔴错误 |
-| `--clone` | bridge + `--clone` | ✅ 纯文本 | 所有回复原样发飞书（非卡片） |
-| **SDK** | bridge + `SDK_EVENT_MODE=true` | ✅ | 飞书走 Agent SDK 结构化事件（替代 PTY 正则解析）。**方案 C**：Web 同步显示 SDK 事件流（飞书+Web 同一 SDK claude，实时同步）；终端 PTY 独立 |
+| **SDK** | bridge + `SDK_EVENT_MODE=true` | ✅ | 飞书走 Agent SDK 结构化事件（独立会话；生产要与终端同一会话请设 `false`） |
 | **web-server** | `--web-server` | ❌ | 独立 WebServer hub（仅 Web UI + Hook API），各 sbot `--web-host` 连接 |
 | **web-only** | `--web`（无飞书凭证） | ❌ | PTY + Web 终端，无飞书 |
 | single/master | `FEISHU_MODE=single/master` | — | 旧模式（deprecated，勿用） |
+
+> v1.5.0 起移除 `--clone`：飞书统一卡片，最终答复按 UTF-8 字节自动分页为多张卡，不再截断。`-c`/`--resume` 仍支持；启动时默认补 `--permission-mode manual`，保证 A2 审批卡片可触发。普通工具过程不发卡。
 
 ## Claude Hooks 集成
 
@@ -148,9 +149,9 @@ Claude 选项（全部透传给 Claude Code CLI）:
 |-----------|------|------|
 | `Stop` | command | 任务完成，更新飞书卡片 |
 | `Notification` | command | Claude 主动通知用户 |
-| `PostToolUse` | command | 工具调用成功（Bash/Write/Edit 等发"🔄 处理中"中间态） |
+| `PostToolUse` | command | 工具调用成功（仅日志，不再发中间态卡片） |
 | `PostToolUseFailure` | command | 工具调用出错 |
-| `SubagentStop` | command | 子代理完成（发"🔄 处理中"中间态） |
+| `SubagentStop` | command | 子代理完成（仅日志） |
 | `SessionStart` | command | 输出 additionalContext，引导 Claude 优先用 AskUserQuestion（结构化选项，飞书端可可靠识别） |
 | `PermissionRequest` | **http**（同步）| **A2 权限审批**：hub 阻塞返回 allow/deny（普通工具自动 allow 等效 bypass；AskUserQuestion 转发飞书选项卡片）。timeout 330s |
 
@@ -241,7 +242,7 @@ Docker web-server (:5554, 仅 Web UI + Hook API，含 /api/hook/approval 端点)
 
 `sbot init` 选择要用的那只咪，写入 `~/.shrimpbot/config.json`。
 
-所有飞书卡片标题带 **[目录名] 前缀**（如 `[loging] 🟢 完成`、`[pve] 🟡 请选择`），多咪并行时一眼区分项目；取自 `CLAUDE_CWD` 末段，与 Web 端 tab（`Log咪 (loging)`）同款。纯文本消息（clone 模式）不带。
+所有飞书卡片标题带 **[目录名] 前缀**（如 `[loging] 🟢 完成`、`[pve] 🟡 请选择`），多咪并行时一眼区分项目；取自 `CLAUDE_CWD` 末段，与 Web 端 tab（`Log咪 (loging)`）同款。纯文本降级消息不带。
 
 ## systemd 服务
 
