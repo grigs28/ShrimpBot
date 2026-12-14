@@ -18,6 +18,12 @@ import { sanitizeFeishuMarkdown } from './markdown-sanitizer.js';
 import {
   looksLikeQuestion as looksLikeQuestionText,
 } from './prompt-detect.js';
+import {
+  formatQuestionCard,
+  resolveOptionAnswer,
+  parseNewCommand,
+  type AskQuestion,
+} from './ask-user-question.js';
 
 export interface BridgeConfig {
   feishuAppId: string;
@@ -56,10 +62,6 @@ export class FeishuBridge {
   private tag: string;
   private wsClient: lark.WSClient | null = null;
   private stdinRl: readline.Interface | null = null;
-
-  private pendingOptions: string[] = [];
-  private optionTimer: ReturnType<typeof setTimeout> | null = null;
-  private waitingForAnswer = false;
 
   private passthrough = false;
   private streamBuffer = '';
@@ -140,8 +142,9 @@ export class FeishuBridge {
    * AskUserQuestion 串行：同时只有一个挂起审批。
    */
   private pendingQuestions = new Map<string, {
-    questions: any[];
+    questions: AskQuestion[];
     timer: NodeJS.Timeout;
+    index: number;
   }>();
 
   private static readonly DANGEROUS_PATTERNS = [
@@ -206,8 +209,6 @@ export class FeishuBridge {
     this.pty.onEvent((event) => {
       if (event.type === 'response') {
         this.handleClaudeResponse(event.text, event.isComplete, event.isYesNo);
-      } else if (event.type === 'question') {
-        this.handleQuestion(event.options);
       } else if (event.type === 'error') {
         const targetChatId = this.responseChatId || this.defaultChatId;
         if (targetChatId) {
@@ -405,45 +406,69 @@ export class FeishuBridge {
     // 命中后立即 return，不走正常 dispatch，避免把 "1" 发给 claude 当新消息。
     // 投递方式：sendToPty(answer)——claude 已在 AskUserQuestion TUI 等待（handleAskUserQuestion
     // 收到请求时立即回了 allow），把选项 label 写进 PTY 即被 claude 接收。
-    // （updatedInput 注入对 AskUserQuestion 无效——它改工具输入不改结果，故改用 PTY 投递。）
+    // 多问题时逐题展示；/new <内容> 可取消挂起并发送新消息。
     if (this.pendingQuestions.size > 0) {
       const entry = this.pendingQuestions.entries().next().value;
       if (entry) {
         const [toolUseId, pending] = entry;
-        const q = pending.questions?.[0] || {};
-        const opts: any[] = q.options || [];
-        let answer = text;
-        if (/^\d+$/.test(text)) {
-          const idx = parseInt(text, 10) - 1;
-          if (opts[idx]) answer = String(opts[idx].label);
-        } else {
-          const match = opts.find((o: any) => o.label === text);
-          if (match) answer = String(match.label);
-        }
-        clearTimeout(pending.timer);
-        this.pendingQuestions.delete(toolUseId);
-        logger.info(this.tag, `[${chatLabel}] AskUserQuestion 回复: "${text}" → "${answer}"，写入 PTY (${event.chatId})`);
-        this.sendToPty(answer);
-        void this.patchCard('green', '🟢 已选择', answer);
-        return;
-      }
-    }
+        const { isNew, payload } = parseNewCommand(text);
 
-    // 等待选项回答 → 直接发送（排除命令、问句和新请求，防止误吞）
-    if (this.waitingForAnswer) {
-      const isLikelyCommand = /^(ls|dir|cat|pwd|cd|help|hi|hello|quit|exit|push|git|npm|pnpm|yarn|重启|部署|更新|帮我|查|看|运行|修复|安装|测试|改|为什么|怎么)/i.test(text)
-        || text.length > 50;
-      const isLikelyQuestion = this.looksLikeQuestion(text);
-      if (!isLikelyCommand && !isLikelyQuestion) {
-        this.waitingForAnswer = false;
-        logger.info(this.tag, `[${chatLabel}] 飞书回答 → Claude: "${text}" (${event.chatId})`);
+        if (isNew) {
+          clearTimeout(pending.timer);
+          this.pendingQuestions.delete(toolUseId);
+          logger.info(this.tag, `[${chatLabel}] /new 取消 AskUserQuestion，发送新消息: "${payload.slice(0, 50)}"`);
+          // 先尝试 Esc 退出 TUI 提问，再按新消息派发
+          if (this.pty.isRunning()) this.pty.writeRaw('\x1b');
+          setTimeout(() => this.dispatchToClaude(event, payload), 500);
+          return;
+        }
+
+        const question = pending.questions[pending.index];
+        const answer = resolveOptionAnswer(text, question);
+
+        if (answer !== null) {
+          this.sendToPty(answer);
+          pending.index++;
+          if (pending.index < pending.questions.length) {
+            clearTimeout(pending.timer);
+            pending.timer = this.armAskTimeout(toolUseId);
+            void this.patchCard('yellow', '🟡 请选择', formatQuestionCard(pending.questions, pending.index));
+            logger.info(this.tag, `[${chatLabel}] AskUserQuestion 第 ${pending.index}/${pending.questions.length} 题答案: "${answer}"，写入 PTY`);
+          } else {
+            clearTimeout(pending.timer);
+            this.pendingQuestions.delete(toolUseId);
+            void this.patchCard('green', '🟢 已选择', answer);
+            logger.info(this.tag, `[${chatLabel}] AskUserQuestion 回复: "${text}" → "${answer}"，写入 PTY (${event.chatId})`);
+          }
+          return;
+        }
+
+        // 不是编号/选项名：短文本可作为 Other 自由回答；长文本/问句/命令先不吞。
+        const looksLikeNew = this.looksLikeQuestion(text)
+          || text.length > 50
+          || /^(ls|dir|cat|pwd|cd|help|hi|hello|quit|exit|push|git|npm|pnpm|yarn|重启|部署|更新|帮我|查|看|运行|修复|安装|测试|改|为什么|怎么)/i.test(text);
+        if (looksLikeNew) {
+          void this.patchCard('yellow', '🟡 请选择', `${formatQuestionCard(pending.questions, pending.index)}\n\n⚠️ 请先回复编号/选项名；发新消息用 /new <内容>`);
+          logger.info(this.tag, `[${chatLabel}] AskUserQuestion 挂起中，未吞掉新消息: "${text.slice(0, 50)}"`);
+          return;
+        }
+
+        // 其他短文本：作为 Other 自由回答
         this.sendToPty(text);
-        this.claudeBusy = true;
+        pending.index++;
+        if (pending.index < pending.questions.length) {
+          clearTimeout(pending.timer);
+          pending.timer = this.armAskTimeout(toolUseId);
+          void this.patchCard('yellow', '🟡 请选择', formatQuestionCard(pending.questions, pending.index));
+          logger.info(this.tag, `[${chatLabel}] AskUserQuestion 自由回答，进入第 ${pending.index + 1} 题`);
+        } else {
+          clearTimeout(pending.timer);
+          this.pendingQuestions.delete(toolUseId);
+          void this.patchCard('green', '🟢 已选择', text);
+          logger.info(this.tag, `[${chatLabel}] AskUserQuestion 自由回答: "${text.slice(0, 50)}"`);
+        }
         return;
       }
-      // 看起来像命令/问句/新请求而非选项回答 → 取消等待，按正常消息处理
-      logger.info(this.tag, `[${chatLabel}] 取消 waitingForAnswer，当作新消息: "${text.slice(0, 50)}"`);
-      this.waitingForAnswer = false;
     }
 
     // Claude 忙碌 → 排队
@@ -573,25 +598,24 @@ export class FeishuBridge {
     // 1) 立即回 allow：让 claude 执行 AskUserQuestion 进 TUI 等待（答案后续由 PTY 投递）
     this.sendApprovalResponse(toolUseId, { behavior: 'allow' });
 
-    // 2) 渲染干净选项卡片：问题 + 编号选项 + 回复方式提示
-    const lines: string[] = ['🟡 请选择（回复编号或选项名）：'];
-    for (const q of questions || []) {
-      if (q?.question) lines.push(String(q.question));
-      (q?.options || []).forEach((o: any, i: number) => {
-        lines.push(`${i + 1}. ${o?.label}${o?.description ? ' - ' + o.description : ''}`);
-      });
-    }
-    void this.patchCard('yellow', '🟡 请选择', lines.join('\n'));
+    // 2) 渲染当前问题：多问题时逐题展示
+    const normalized = (questions || []) as AskQuestion[];
+    logger.info(this.tag, `AskUserQuestion 挂起: ${normalized.length} 个问题 (${toolUseId})`);
+    void this.patchCard('yellow', '🟡 请选择', formatQuestionCard(normalized, 0));
 
     // 3) 注册挂起：5min 超时清条目（claude 仍在 TUI 等待，可补答；不再 deny，因已 allow）
-    const timer = setTimeout(() => {
+    const timer = this.armAskTimeout(toolUseId);
+    this.pendingQuestions.set(toolUseId, { questions: normalized, timer, index: 0 });
+  }
+
+  private armAskTimeout(toolUseId: string): NodeJS.Timeout {
+    return setTimeout(() => {
       if (this.pendingQuestions.has(toolUseId)) {
         this.pendingQuestions.delete(toolUseId);
         logger.warn(this.tag, `AskUserQuestion 5min 无回复，已超时（claude 仍在 TUI 等待，可从终端/Web/飞书补答） (${toolUseId})`);
         void this.patchCard('red', '🔴 选择超时', '5 分钟无回复，可从终端/Web/飞书补答');
       }
     }, 5 * 60 * 1000);
-    this.pendingQuestions.set(toolUseId, { questions: questions || [], timer });
   }
 
   /** A2：经远程 WS 回 approval-response 给 hub（decision 为完整 PermissionResult） */
@@ -624,8 +648,7 @@ export class FeishuBridge {
     const chatLabel = event.chatType === 'p2p' ? '私聊' : '群聊';
     logger.info(this.tag, `[${chatLabel}] 飞书 → Claude: "${text.slice(0, 100)}" (${event.chatId})`);
 
-    this.pendingOptions = [];
-    if (this.optionTimer) clearTimeout(this.optionTimer);
+    this.pendingQuestions.clear();
     this.claudeBusy = true;
 
     // 发 🔵 思考中卡片
@@ -809,38 +832,6 @@ export class FeishuBridge {
     if (this.lastTranscriptPath && !this.completionHandled) {
       if (this.stopHookTimer) clearTimeout(this.stopHookTimer);
       this.doFinalPatch();
-    }
-  }
-
-  private handleQuestion(options: string[]): void {
-    if (!this.firstMessageReceived) return;
-    const targetChatId = this.responseChatId || this.defaultChatId;
-    if (!targetChatId) return;
-    this.pendingOptions.push(...options);
-    if (this.optionTimer) clearTimeout(this.optionTimer);
-    this.optionTimer = setTimeout(() => this.flushOptions(), 800);
-  }
-
-  private flushOptions(): void {
-    this.optionTimer = null;
-    if (this.pendingOptions.length === 0) { this.processQueue(); return; }
-
-    const targetChatId = this.responseChatId || this.defaultChatId;
-    if (!targetChatId) return;
-
-    const options = [...this.pendingOptions];
-    this.pendingOptions = [];
-    this.waitingForAnswer = true;
-
-    const optionText = options.map((opt, i) => `${i + 1}. ${opt}`).join('\n');
-    const message = `📋 请回复编号选择：\n${optionText}`;
-
-    void this.patchCard('yellow', '🟡 等待选择', message);
-    if (!this.passthrough) {
-      const terminal = ['', '━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━',
-        '📋 Claude 提问，请回复编号（飞书或终端均可）：', optionText,
-        '━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━', ''].join('\n');
-      fs.writeSync(2, `\x1b[33m${terminal}\x1b[0m\n`);
     }
   }
 
@@ -1468,14 +1459,11 @@ export class FeishuBridge {
   stop(): void {
     this.stopped = true;
     if (this.sendTimer) { clearTimeout(this.sendTimer); this.sendTimer = null; }
-    if (this.optionTimer) { clearTimeout(this.optionTimer); this.optionTimer = null; }
     if (this.busyTimer) { clearTimeout(this.busyTimer); this.busyTimer = null; }
     if (this.stopHookTimer) { clearTimeout(this.stopHookTimer); this.stopHookTimer = null; }
     if (this.completionTimer) { clearTimeout(this.completionTimer); this.completionTimer = null; }
-    this.pendingOptions = [];
     for (const p of this.pendingQuestions.values()) clearTimeout(p.timer);
     this.pendingQuestions.clear();
-    this.waitingForAnswer = false;
     this.messageQueue = [];
     this.claudeBusy = false;
     if (this.remoteWebWs) { this.remoteWebWs.close(); this.remoteWebWs = null; }
