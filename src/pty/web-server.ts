@@ -204,7 +204,7 @@ export class WebServer {
   };
 
   private setupRoutes(): void {
-    this.app.use(express.json());
+    this.app.use(express.json({ limit: '2mb' }));
 
     // ── 认证路由（公开） ──
 
