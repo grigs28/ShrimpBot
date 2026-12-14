@@ -47,6 +47,15 @@ const SENSITIVE_PATH_DENY: readonly string[] = [
   'Edit(./.env)',
   'Edit(**/.env*)',
   'Edit(~/.ssh/**)',
+  'MultiEdit(./.env)',
+  'MultiEdit(**/.env*)',
+  'MultiEdit(~/.ssh/**)',
+  'NotebookEdit(./.env)',
+  'NotebookEdit(**/.env*)',
+  'NotebookEdit(~/.ssh/**)',
+  'Grep(**/.env*)',
+  'Grep(~/.ssh/**)',
+  'Grep(~/.aws/**)',
 ];
 
 export interface SDKSessionOptions {

@@ -21,7 +21,7 @@ const FENCE_CLOSE = /^ {0,3}(`{3,}|~{3,})\s*$/;
 const DANGEROUS_TAGS = 'at|person|a|link|font|text_tag|number_tag|raw|audio|img|iframe|script|style';
 const OPEN_TAG = new RegExp(`<(${DANGEROUS_TAGS})\\b`, 'gi');
 const CLOSE_TAG = new RegExp(`</(${DANGEROUS_TAGS})>`, 'gi');
-const ENTITY = /&(#\d+|#x[0-9a-f]+|[a-z][a-z0-9]+);/gi;
+const ENTITY = /&(#\d+|#x[0-9a-f]+|[a-z][a-z0-9]+);?/gi;
 
 /** 围栏代码体：保留普通代码（<div>、a < b），但中和实体/控制标签/图片语法。 */
 function sanitizeFenceLine(line: string): string {

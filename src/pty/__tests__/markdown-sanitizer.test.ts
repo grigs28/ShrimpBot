@@ -27,6 +27,14 @@ describe('sanitizeFeishuMarkdown', () => {
     expect(out).toContain('<div>a < b</div>');
   });
 
+  it('围栏代码体内无分号实体也被中和', () => {
+    const input = '```\n&#60at id=all&#62\n&ltat id=all&gt\n```';
+    const out = sanitizeFeishuMarkdown(input);
+    expect(out).not.toContain('&#60at');
+    expect(out).not.toContain('&ltat');
+    expect(out).toContain('&amp;#60;');
+    expect(out).toContain('&amp;lt');
+  });
   it('围栏代码体内 HTML 实体与图片语法被中和', () => {
     const input = '```\n&#60;at id=all&#62;\n&lt;at id=all&gt;\n![x](https://evil)\n<div>a < b</div>\n```';
     const out = sanitizeFeishuMarkdown(input);
