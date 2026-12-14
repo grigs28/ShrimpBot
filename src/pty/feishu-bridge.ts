@@ -13,7 +13,7 @@ import type { SDKBridgeEvent, ApprovalRequest, PermissionResult } from '../sdk/s
 import { ReadyGate, deliverWhenReady } from './readiness-gate.js';
 import { RoundState } from './round-state.js';
 import { cardTagPrefix } from './card-tag.js';
-import { buildCard2, splitMarkdownTables } from './card-builder.js';
+import { buildCard2, buildCardChunks, splitMarkdownTables } from './card-builder.js';
 
 export interface BridgeConfig {
   feishuAppId: string;
@@ -38,6 +38,11 @@ interface ChatInfo {
   chatType: 'p2p' | 'group';
   discoveredAt: number;
 }
+
+type SendItem =
+  | { kind: 'text'; chatId: string; text: string; label: string; resolve: () => void }
+  | { kind: 'post'; chatId: string; text: string; label: string; resolve: () => void }
+  | { kind: 'card'; chatId: string; color: string; title: string; content: string; label: string; resolve: () => void };
 
 export class FeishuBridge {
   private feishuService: lark.Client;
@@ -88,7 +93,7 @@ export class FeishuBridge {
   private busyTimer: ReturnType<typeof setTimeout> | null = null;
 
   /** 飞书发送队列：串行化所有发送，确保限频 */
-  private sendQueue: Array<{ chatId: string; text: string; rich: boolean; label: string }> = [];
+  private sendQueue: SendItem[] = [];
   private sendLock = false;
   private lastSendTime = 0;
   private readonly SEND_INTERVAL_MS = 2500; // 两次发送最小间隔（飞书：5条/10秒/会话）
@@ -1006,25 +1011,26 @@ export class FeishuBridge {
     }
   }
 
-  /** Patch 当前卡片（完成/进度/选项）
-   *  只有最终完成（🟢）或选项（🟡）才清掉 currentCardId
-   *  进度更新（🔄）保持 currentCardId，允许后续继续更新
+  /** Patch 当前卡片（完成/选项/错误）。
+   *  内容必须已经分页；若意外超过 30KB，降级 post md，不做静默截断。
    */
   private async patchCard(color: string, title: string, content: string, keepAlive = false): Promise<void> {
     const chatId = this.currentCardChatId || this.responseChatId || this.defaultChatId;
     if (!chatId) return;
 
-    // 截断到 28K
-    const truncated = content.length > 28000
-      ? content.slice(0, 14000) + '\n\n... (内容过长已截断) ...\n\n' + content.slice(-14000)
-      : content;
+    const card = this.buildCard(color, title, content);
+    if (Buffer.byteLength(JSON.stringify(card), 'utf8') > 30 * 1024) {
+      logger.error(this.tag, `卡片内容超过 30KB，降级 post md: ${title}`);
+      await this.enqueueSend(chatId, `${title}\n${content}`, true, '卡片超限降级');
+      return;
+    }
 
     // 有 messageId → patch
     if (this.currentCardId) {
       try {
         await this.feishuService.im.v1.message.patch({
           path: { message_id: this.currentCardId },
-          data: { content: JSON.stringify(this.buildCard(color, title, truncated)) },
+          data: { content: JSON.stringify(card) },
         });
         logger.info(this.tag, `卡片已更新: ${title}`);
         if (!keepAlive) {
@@ -1044,7 +1050,7 @@ export class FeishuBridge {
         data: {
           receive_id: chatId,
           msg_type: 'interactive',
-          content: JSON.stringify(this.buildCard(color, title, truncated)),
+          content: JSON.stringify(card),
         },
         params: { receive_id_type: 'chat_id' },
       });
@@ -1057,33 +1063,49 @@ export class FeishuBridge {
         return;
       }
     } catch (err) {
-      // 最后降级纯文本
-      logger.warn(this.tag, `卡片发送失败，降级 text: ${err}`);
-      this.enqueueSend(chatId, `${title}\n${truncated.slice(0, 4000)}`, false, title);
+      // 降级 post md，避免只发 4000 字
+      logger.warn(this.tag, `卡片发送失败，降级 post md: ${err}`);
+      await this.enqueueSend(chatId, `${title}\n${content}`, true, title);
     }
     this.currentCardId = null;
     this.currentCardChatId = null;
   }
 
+  /** 最终卡：第一块 patch 当前思考卡，其余按顺序入队续卡 */
+  private async emitFinalCard(color: string, title: string, content: string): Promise<void> {
+    const chunks = buildCardChunks(color, title, content);
+    if (chunks.length === 0) return;
+
+    const chatId = this.currentCardChatId || this.responseChatId || this.defaultChatId;
+    await this.patchCard(chunks[0]!.color, chunks[0]!.title, chunks[0]!.content);
+
+    const rest = chunks.slice(1);
+    if (rest.length > 0 && chatId) {
+      await Promise.all(rest.map(chunk => this.enqueueCard(
+        chatId,
+        chunk.color,
+        chunk.title,
+        chunk.content,
+        `续卡 ${chunk.title}`,
+      )));
+    }
+  }
+
+  /** 发送一组独立卡片（不 patch 当前卡片），内容自动分页 */
+  private async sendCardGroup(chatId: string, color: string, title: string, content: string): Promise<void> {
+    const chunks = buildCardChunks(color, title, content);
+    await Promise.all(chunks.map(chunk => this.enqueueCard(
+      chatId,
+      chunk.color,
+      chunk.title,
+      chunk.content,
+      chunk.title,
+    )));
+  }
+
   /** 发送独立的交互式卡片（不影响 currentCardId，不 patch 现有卡片） */
   private async sendIndependentCard(chatId: string, color: string, title: string, content: string): Promise<void> {
-    const truncated = content.length > 28000
-      ? content.slice(0, 14000) + '\n\n... (内容过长已截断) ...\n\n' + content.slice(-14000)
-      : content;
-    try {
-      await this.feishuService.im.v1.message.create({
-        data: {
-          receive_id: chatId,
-          msg_type: 'interactive',
-          content: JSON.stringify(this.buildCard(color, title, truncated)),
-        },
-        params: { receive_id_type: 'chat_id' },
-      });
-      logger.info(this.tag, `独立卡片已发送: ${title}`);
-    } catch (err) {
-      logger.warn(this.tag, `独立卡片发送失败，降级文本: ${err}`);
-      this.enqueueSend(chatId, `${title}\n${truncated.slice(0, 4000)}`, true, title);
-    }
+    await this.sendCardGroup(chatId, color, title, content);
   }
 
   /** 构建飞书 Card JSON 2.0（[目录名] 前缀在此统一拼接） */
@@ -1093,12 +1115,43 @@ export class FeishuBridge {
   }
 
   /**
-   * 入队发送（所有飞书发送必须经过此方法，确保串行化+限频）
+   * 入队发送（所有飞书发送必须经过此方法，确保串行化+限频）。
+   * 保留原签名，内部按 rich 区分 text/post。
    */
-  private enqueueSend(chatId: string, text: string, rich: boolean, label: string): void {
-    this.sendQueue.push({ chatId, text, rich, label });
-    logger.info(this.tag, `飞书 ← 入队 (${chatId}): ${label}`);
-    this.drainSendQueue();
+  private enqueueSend(chatId: string, text: string, rich: boolean, label: string): Promise<void> {
+    return new Promise(resolve => {
+      this.sendQueue.push({ kind: rich ? 'post' : 'text', chatId, text, label, resolve });
+      logger.info(this.tag, `飞书 ← 入队 (${chatId}): ${label}`);
+      void this.drainSendQueue();
+    });
+  }
+
+  /** 入队一张已经分页的卡片 */
+  private enqueueCard(chatId: string, color: string, title: string, content: string, label: string): Promise<void> {
+    return new Promise(resolve => {
+      this.sendQueue.push({ kind: 'card', chatId, color, title, content, label, resolve });
+      logger.info(this.tag, `飞书 ← 入队卡片 (${chatId}): ${label}`);
+      void this.drainSendQueue();
+    });
+  }
+
+  private async sendItem(item: SendItem): Promise<void> {
+    if (item.kind === 'card') {
+      await this.feishuService.im.v1.message.create({
+        data: {
+          receive_id: item.chatId,
+          msg_type: 'interactive',
+          content: JSON.stringify(this.buildCard(item.color, item.title, item.content)),
+        },
+        params: { receive_id_type: 'chat_id' },
+      });
+      return;
+    }
+    if (item.kind === 'post') {
+      await this.doSendPostMd(item.chatId, item.text);
+      return;
+    }
+    await this.doSendRawText(item.chatId, item.text);
   }
 
   /**
@@ -1120,28 +1173,33 @@ export class FeishuBridge {
       this.lastSendTime = Date.now();
 
       try {
-        if (item.rich) {
-          await this.doSendPostMd(item.chatId, item.text);
-        } else {
-          await this.doSendRawText(item.chatId, item.text);
+        try {
+          await this.sendItem(item);
+          logger.info(this.tag, `飞书 ← 已发送 (${item.chatId}): ${item.label}`);
+        } catch (err: any) {
+          const msg = err?.response?.data?.msg || String(err);
+          if (msg.includes('rate limit') || msg.includes('230020')) {
+            logger.warn(this.tag, `飞书限频，等待 5 秒后重试`);
+            await new Promise(r => setTimeout(r, 5000));
+            await this.sendItem(item);
+            logger.info(this.tag, `飞书 ← 限频重试成功 (${item.chatId}): ${item.label}`);
+          } else {
+            throw err;
+          }
         }
-        logger.info(this.tag, `飞书 ← 已发送 (${item.chatId}): ${item.label}`);
       } catch (err: any) {
-        const msg = err?.response?.data?.msg || String(err);
-        if (msg.includes('rate limit') || msg.includes('230020')) {
-          logger.warn(this.tag, `飞书限频，等待 5 秒后重试`);
-          await new Promise(r => setTimeout(r, 5000));
-          // 重试一次
+        logger.error(this.tag, `发送飞书失败: ${err}`);
+        // 卡片失败 → post md 兜底；仍失败 → text 兜底，绝不静默丢弃
+        if (item.kind === 'card') {
+          const fallback = `${item.title}\n${item.content}`;
           try {
-            if (item.rich) {
-              await this.doSendPostMd(item.chatId, item.text);
-            } else {
-              await this.doSendRawText(item.chatId, item.text);
-            }
-          } catch (_) { /* 放弃 */ }
-        } else {
-          logger.error(this.tag, `发送飞书失败: ${err}`);
+            await this.doSendPostMd(item.chatId, fallback);
+          } catch {
+            try { await this.doSendRawText(item.chatId, fallback); } catch (_) { /* 已记录 */ }
+          }
         }
+      } finally {
+        item.resolve();
       }
     }
 
@@ -1372,6 +1430,7 @@ export class FeishuBridge {
   }
 
   /** 最终 patch：优先用 Stop hook 的 last_assistant_message */
+  /** 最终收尾：取权威内容 → 分页发卡 → 再放行下一轮 */
   private doFinalPatch(): void {
     if (this.completionHandled) return;
     this.completionHandled = true;
@@ -1383,11 +1442,18 @@ export class FeishuBridge {
     const ptyText = (this.fallbackPtyText || '').trim();
     const content = hookMsg || bufferText || ptyText;
     const source = hookMsg ? 'hook' : bufferText ? 'buffer' : 'pty';
-    logger.info(this.tag, `最终 patch: ${content.length}字 (source=${source}, hook=${hookMsg.length}, buffer=${bufferText.length}, pty=${ptyText.length})`);
-    if (content.trim()) {
-      this.patchCard('green', '🟢 完成', content);
+    logger.info(this.tag, `最终卡片: ${content.length}字 (source=${source}, hook=${hookMsg.length}, buffer=${bufferText.length}, pty=${ptyText.length})`);
+    void this.finalizeAndProcess(content.trim() ? content : '（无文本回复）');
+  }
+
+  private async finalizeAndProcess(content: string): Promise<void> {
+    try {
+      await this.emitFinalCard('green', '🟢 完成', content);
+    } catch (err) {
+      logger.error(this.tag, `最终卡片发送失败: ${err}`);
+    } finally {
+      this.processQueue();
     }
-    this.processQueue();
   }
 
   // ========== 检测方法 ==========
