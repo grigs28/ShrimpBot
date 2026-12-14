@@ -426,17 +426,19 @@ export class FeishuBridge {
       }
     }
 
-    // 等待选项回答 → 直接发送（但排除常见命令，防止误判）
+    // 等待选项回答 → 直接发送（排除命令、问句和新请求，防止误吞）
     if (this.waitingForAnswer) {
-      const isLikelyCommand = /^(ls|dir|cat|pwd|cd|help|hi|hello|你好|测试)/i.test(text) || text.length > 50;
-      if (!isLikelyCommand) {
+      const isLikelyCommand = /^(ls|dir|cat|pwd|cd|help|hi|hello|quit|exit|push|git|npm|pnpm|yarn|重启|部署|更新|帮我|查|看|运行|修复|安装|测试|改|为什么|怎么)/i.test(text)
+        || text.length > 50;
+      const isLikelyQuestion = this.looksLikeQuestion(text);
+      if (!isLikelyCommand && !isLikelyQuestion) {
         this.waitingForAnswer = false;
         logger.info(this.tag, `[${chatLabel}] 飞书回答 → Claude: "${text}" (${event.chatId})`);
         this.sendToPty(text);
         this.claudeBusy = true;
         return;
       }
-      // 看起来像命令而非选项回答 → 取消等待，按正常消息处理
+      // 看起来像命令/问句/新请求而非选项回答 → 取消等待，按正常消息处理
       logger.info(this.tag, `[${chatLabel}] 取消 waitingForAnswer，当作新消息: "${text.slice(0, 50)}"`);
       this.waitingForAnswer = false;
     }
@@ -1402,8 +1404,10 @@ export class FeishuBridge {
   }
 
   private looksLikeQuestion(text: string): boolean {
-    // 只认"明确选择指令"或问号结尾，避免解释性文本里的"选项/选择"词被误判为选择意图
-    return /[？?]\s*$/m.test(text) || /请选择|请回复编号|选一个|选哪个|pick|choose|select/i.test(text);
+    // 只看最后一行：避免解释性正文里任意一行的问号/“选择”词造成误判
+    const lines = text.split('\n').map(line => line.trim()).filter(Boolean);
+    const lastLine = lines.length > 0 ? lines[lines.length - 1]! : '';
+    return /[？?]\s*$/.test(lastLine) || /请选择|请回复编号|选一个|选哪个|pick|choose|select/i.test(lastLine);
   }
 
   private containsNumberedOptions(text: string): boolean {
