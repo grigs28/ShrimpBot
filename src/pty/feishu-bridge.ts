@@ -17,8 +17,6 @@ import { buildCard2, buildCardChunks, paginateMarkdown, splitMarkdownTables } fr
 import { sanitizeFeishuMarkdown } from './markdown-sanitizer.js';
 import {
   looksLikeQuestion as looksLikeQuestionText,
-  containsNumberedOptions as containsNumberedOptionsText,
-  isExplicitYesNoPrompt,
 } from './prompt-detect.js';
 
 export interface BridgeConfig {
@@ -785,42 +783,8 @@ export class FeishuBridge {
         // 流式更新 fallbackPtyText，确保 Stop hook 在完成前触发时也有当前轮内容
         this.fallbackPtyText = text;
 
-        // 权限确认 / 编号选项：流式阶段检测到就立即发飞书，不等 ❯
-        // A2 激活（pendingQuestions 非空）时抑制——A2 已显干净卡片且自己处理回复，避免重复/噪声卡片
-        if (!this.waitingForAnswer && !this.permissionNotified && this.pendingQuestions.size === 0) {
-          const isYesNoQ = this.isYesNoQuestion(this.streamBuffer);
-          const hasOpts = this.containsNumberedOptions(this.streamBuffer);
-          if (isYesNoQ || hasOpts) {
-            this.permissionNotified = true;
-            this.waitingForAnswer = true;
-            if (isYesNoQ && !hasOpts && isExplicitYesNoPrompt(this.streamBuffer) && this.config.autoApprove !== false) {
-              // yes/no 且非危险操作 → 自动通过
-              const isDangerous = FeishuBridge.DANGEROUS_PATTERNS.some(p => p.test(this.streamBuffer));
-              if (!isDangerous) {
-                this.permissionNotified = false;
-                this.waitingForAnswer = false;
-                const approveMsg = `[自动通过] ${this.streamBuffer.slice(0, 200)}\n→ 已自动回复 yes`;
-                void this.patchCard('green', '🟢 自动通过', approveMsg);
-                setTimeout(() => { if (this.pty.isRunning()) this.pty.send('yes'); }, 500);
-                return;
-              }
-              // 危险操作 → 发红色卡片等确认
-              this.patchCard('red', '🔴 危险操作', `⚠️ 需要手动确认：\n${this.streamBuffer}`);
-            } else if (isYesNoQ) {
-              this.patchCard('yellow', '🟡 需要确认', this.streamBuffer);
-            } else {
-              const optionLines = this.streamBuffer.split('\n')
-                .filter(l => /\d{1,2}[.)]\s+/.test(l.replace(/^\|\s*/, '').replace(/\s*\|$/, '')))
-                .map(l => l.replace(/^\|\s*/, '').replace(/\s*\|$/, '').trim());
-              if (optionLines.length >= 2) {
-                this.patchCard('yellow', '🟡 请选择', `📋 请回复编号选择：\n${optionLines.join('\n')}`);
-              }
-            }
-            if (!this.passthrough) {
-              fs.writeSync(2, `\x1b[33m⏳ 等待飞书回复确认...\x1b[0m\n`);
-            }
-          }
-        }
+        // 权限/选项统一走 A2（PermissionRequest hook）；这里不再解析 PTY 文本，
+        // 避免长正文里的编号列表被误判成“请选择”并吞掉后续飞书消息。
       }
       return;
     }
@@ -833,58 +797,9 @@ export class FeishuBridge {
       return;
     }
 
-    const hasOptions = this.containsNumberedOptions(text);
-
-    // yes/no 自动通过（仅无编号选项时）
-    if (!hasOptions && isExplicitYesNoPrompt(text) && this.config.autoApprove !== false && (isYesNo || this.isYesNoQuestion(text))) {
-      const isDangerous = FeishuBridge.DANGEROUS_PATTERNS.some(p => p.test(text));
-      if (isDangerous) {
-        this.completionHandled = true;
-        void this.patchCard('red', '🔴 危险操作', `⚠️ 检测到潜在危险操作，需要手动确认：\n${text}`);
-        this.waitingForAnswer = true;
-        if (!this.passthrough) {
-          fs.writeSync(2, `\x1b[31m⚠️ 危险操作！请手动确认（飞书或终端输入 yes/no）：\n${text}\x1b[0m\n`);
-        }
-        this.streamBuffer = '';
-        return;
-      }
-
-      const approveMsg = `[自动通过] ${text}\n→ 已自动回复 yes`;
-      // 自动通过不设 completionHandled，Claude 发 yes 后继续工作，最终 ❯ 才触发 doFinalPatch
-      void this.patchCard('green', '🟢 自动通过', approveMsg);
-      if (!this.passthrough) {
-        fs.writeSync(2, `\x1b[36m${approveMsg}\x1b[0m\n`);
-      }
-      setTimeout(() => { if (this.pty.isRunning()) this.pty.send('yes'); }, 500);
-      this.streamBuffer = '';
-      this.processQueue();
-      return;
-    }
-
     const fullText = text || this.streamBuffer;
     this.streamBuffer = '';
 
-    // 检测是否是 yes/no 或编号选项，需要发飞书
-    const isYesNoQ = this.isYesNoQuestion(fullText);
-    const completionHasOptions = this.containsNumberedOptions(fullText);
-    if (isYesNoQ || completionHasOptions) {
-      // yes/no 或编号选项 → 直接发飞书卡片，等用户回复
-      this.completionHandled = true;
-      this.waitingForAnswer = true;
-      if (isYesNoQ) {
-        void this.patchCard('yellow', '🟡 需要确认', fullText);
-      } else {
-        const optionLines = fullText.split('\n')
-          .filter(l => /^\s*\d{1,2}[.)]\s+/.test(l) || /^\s*[(（]\d{1,2}[)）]\s+/.test(l))
-          .map(l => l.trim());
-        const message = `📋 请回复编号选择：\n${optionLines.join('\n')}`;
-        void this.patchCard('yellow', '🟡 请选择', message);
-      }
-      if (!this.passthrough) {
-        fs.writeSync(2, `\x1b[33m⏳ 等待飞书回复确认...\x1b[0m\n`);
-      }
-      return;
-    }
     // 普通 ❯：标记 PTY 就绪，等 Stop hook 带 transcript 完成卡片
     this.ptyReady = true;
     this.readyGate.markReady();
@@ -1410,10 +1325,6 @@ export class FeishuBridge {
 
   private looksLikeQuestion(text: string): boolean {
     return looksLikeQuestionText(text);
-  }
-
-  private containsNumberedOptions(text: string): boolean {
-    return containsNumberedOptionsText(text);
   }
 
   // ========== 持久化 ==========
