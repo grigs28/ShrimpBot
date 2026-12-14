@@ -3,6 +3,9 @@
  *
  * 这里的函数都是纯函数，不依赖飞书 SDK，便于单测。
  * 分页目标：单张卡片 JSON（含 header/JSON 转义）不超过 30KB。
+ *
+ * 安全约束：分页按增量字节计数，围栏 info-string / 表头有上限，
+ * 并对总块数与总输出字节设硬上限，避免恶意超长 Markdown 造成 CPU/内存放大。
  */
 
 export interface CardChunk {
@@ -13,6 +16,12 @@ export interface CardChunk {
 
 const DEFAULT_CONTENT_BYTES = 24 * 1024;
 const MAX_CARD_BYTES = 30 * 1024;
+const MAX_INPUT_BYTES = 1024 * 1024;
+const MAX_CHUNKS = 512;
+const MAX_TOTAL_BYTES = 4 * 1024 * 1024;
+const MAX_FENCE_MARKER_BYTES = 8;
+const MAX_FENCE_LANG_BYTES = 64;
+const MAX_TABLE_HEADER_BYTES = 4096;
 
 const FENCE_START = /^\s*(`{3,}|~{3,})(.*)$/;
 const TABLE_ROW = /^\s*\|.*\|\s*$/;
@@ -20,6 +29,20 @@ const TABLE_SEP = /^\s*\|[\s\-:|]+\|\s*$/;
 
 function utf8Bytes(text: string): number {
   return Buffer.byteLength(text, 'utf8');
+}
+
+/** 按 UTF-8 字节截断，保留完整 Unicode 码点。 */
+function capUtf8(text: string, maxBytes: number): string {
+  if (utf8Bytes(text) <= maxBytes) return text;
+  let out = '';
+  let bytes = 0;
+  for (const ch of text) {
+    const size = utf8Bytes(ch);
+    if (bytes + size > maxBytes) break;
+    out += ch;
+    bytes += size;
+  }
+  return out;
 }
 
 /** 构建 Card JSON 2.0。markdown 为数组时生成多个 markdown element。 */
@@ -53,8 +76,10 @@ function isTableHeader(lines: string[], i: number): boolean {
 }
 
 function renderFence(seg: Extract<Segment, { kind: 'fence' }>, forceClose = false): string {
-  const close = seg.closed || forceClose ? `\n${seg.marker}` : '';
-  return `${seg.marker}${seg.lang}\n${seg.body.join('\n')}${close}`;
+  const marker = capUtf8(seg.marker, MAX_FENCE_MARKER_BYTES);
+  const lang = capUtf8(seg.lang, MAX_FENCE_LANG_BYTES);
+  const close = seg.closed || forceClose ? `\n${marker}` : '';
+  return `${marker}${lang}\n${seg.body.join('\n')}${close}`;
 }
 
 function renderTable(seg: Extract<Segment, { kind: 'table' }>): string {
@@ -126,19 +151,26 @@ function tokenize(content: string): Segment[] {
   return segments;
 }
 
+/** 按 Unicode 码点切分超长单行；增量计数，O(n)。 */
 function splitByCodePoints(line: string, maxBytes: number): string[] {
   const budget = Math.max(1, maxBytes);
   const out: string[] = [];
   let current = '';
+  let currentBytes = 0;
+
   for (const ch of line) {
-    if (utf8Bytes(current + ch) > budget) {
-      if (current) out.push(current);
+    const size = utf8Bytes(ch);
+    if (currentBytes + size > budget && current.length > 0) {
+      out.push(current);
       current = ch;
+      currentBytes = size;
     } else {
       current += ch;
+      currentBytes += size;
     }
   }
-  if (current) out.push(current);
+
+  if (current.length > 0) out.push(current);
   return out.length > 0 ? out : [''];
 }
 
@@ -146,19 +178,35 @@ function splitByCodePoints(line: string, maxBytes: number): string[] {
  * 按 UTF-8 字节分页：
  * - 代码围栏跨页时自动闭合/重开；
  * - 表格跨页时重复表头与分隔行；
- * - 超长单行按 Unicode 码点硬切。
+ * - 超长单行按 Unicode 码点硬切；
+ * - 对块数/总字节设硬上限，超限时追加明确提示（不静默丢）。
  */
 export function paginateMarkdown(content: string, maxBytes: number): string[] {
   const budget = Math.max(1, maxBytes);
   const segments = tokenize(content);
   const chunks: string[] = [];
+  let totalBytes = 0;
+  let stopped = false;
+
+  const pushChunk = (text: string): boolean => {
+    if (stopped) return false;
+    const size = utf8Bytes(text);
+    if (chunks.length >= MAX_CHUNKS || totalBytes + size > MAX_TOTAL_BYTES) {
+      stopped = true;
+      chunks.push('（内容超过安全上限，已停止分页；完整内容见终端/Web）');
+      return false;
+    }
+    chunks.push(text);
+    totalBytes += size;
+    return true;
+  };
 
   let current = '';
   let currentBytes = 0;
 
   const flush = (): void => {
     if (current.length > 0) {
-      chunks.push(current);
+      pushChunk(current);
       current = '';
       currentBytes = 0;
     }
@@ -166,81 +214,134 @@ export function paginateMarkdown(content: string, maxBytes: number): string[] {
 
   const append = (text: string): void => {
     if (text.length === 0 && current.length === 0) return;
-    const add = current.length > 0 ? utf8Bytes(text) + 1 : utf8Bytes(text);
-    if (current.length > 0 && currentBytes + add > budget) flush();
-    current = current.length > 0 ? `${current}\n${text}` : text;
-    currentBytes = utf8Bytes(current);
+    const textBytes = utf8Bytes(text);
+    if (current.length > 0 && currentBytes + textBytes + 1 > budget) flush();
+    if (current.length > 0) {
+      current = `${current}\n${text}`;
+      currentBytes += textBytes + 1;
+    } else {
+      current = text;
+      currentBytes = textBytes;
+    }
   };
 
   const pushDirect = (text: string): void => {
     flush();
-    chunks.push(text);
+    pushChunk(text);
+  };
+
+  const pushPlainLine = (line: string): void => {
+    if (utf8Bytes(line) > budget) {
+      for (const piece of splitByCodePoints(line, budget)) pushDirect(piece);
+    } else {
+      append(line);
+    }
   };
 
   for (const seg of segments) {
+    if (stopped) break;
+
     if (seg.kind === 'text') {
-      for (const line of seg.lines) {
-        if (utf8Bytes(line) > budget) {
-          for (const piece of splitByCodePoints(line, budget)) pushDirect(piece);
-        } else {
-          append(line);
-        }
-      }
+      for (const line of seg.lines) pushPlainLine(line);
       continue;
     }
 
     if (seg.kind === 'fence') {
-      const rendered = renderFence(seg, true);
-      if (utf8Bytes(rendered) <= budget) {
-        append(rendered);
+      const marker = capUtf8(seg.marker, MAX_FENCE_MARKER_BYTES);
+      const lang = capUtf8(seg.lang, MAX_FENCE_LANG_BYTES);
+      const fenceFixed = utf8Bytes(`${marker}${lang}`) + 2 + utf8Bytes(marker);
+      const renderBody = (body: string[], close: boolean): string =>
+        `${marker}${lang}\n${body.join('\n')}${close ? `\n${marker}` : ''}`;
+
+      const whole = renderBody(seg.body, seg.closed);
+      if (utf8Bytes(whole) <= budget) {
+        append(whole);
         continue;
       }
 
       flush();
-      const overhead = utf8Bytes(`${seg.marker}${seg.lang}\n\n${seg.marker}`);
+
+      // 极端 budget：前缀本身都放不下。只输出一次前缀，正文按普通行切。
+      if (fenceFixed >= budget) {
+        pushChunk(`${marker}${lang}`);
+        for (const line of seg.body) {
+          for (const piece of splitByCodePoints(line, budget)) pushChunk(piece);
+        }
+        pushChunk(marker);
+        continue;
+      }
+
       let group: string[] = [];
+      let groupBytes = 0;
+      const emitGroup = (): void => {
+        if (group.length > 0) {
+          pushChunk(renderBody(group, true));
+          group = [];
+          groupBytes = 0;
+        }
+      };
 
       for (const line of seg.body) {
-        if (utf8Bytes(line) + overhead > budget) {
-          if (group.length > 0) {
-            chunks.push(renderFence({ ...seg, body: group }, true));
-            group = [];
-          }
-          for (const piece of splitByCodePoints(line, Math.max(1, budget - overhead))) {
-            chunks.push(renderFence({ ...seg, body: [piece] }, true));
+        const lineBytes = utf8Bytes(line);
+        if (group.length > 0 && fenceFixed + groupBytes + 1 + lineBytes > budget) emitGroup();
+
+        if (group.length === 0 && fenceFixed + lineBytes > budget) {
+          const pieceBudget = Math.max(1, budget - fenceFixed);
+          for (const piece of splitByCodePoints(line, pieceBudget)) {
+            pushChunk(renderBody([piece], true));
           }
           continue;
         }
 
-        const candidate = [...group, line];
-        if (utf8Bytes(renderFence({ ...seg, body: candidate }, true)) > budget && group.length > 0) {
-          chunks.push(renderFence({ ...seg, body: group }, true));
-          group = [];
-        }
+        groupBytes += group.length === 0 ? lineBytes : lineBytes + 1;
         group.push(line);
       }
-
-      if (group.length > 0) chunks.push(renderFence({ ...seg, body: group }, true));
+      emitGroup();
       continue;
     }
 
-    const rendered = renderTable(seg);
-    if (utf8Bytes(rendered) <= budget) {
-      append(rendered);
+    // table：表头/分隔行过大时退回普通文本，避免逐行重复放大。
+    const headerFixed = utf8Bytes(seg.header) + 1 + utf8Bytes(seg.sep);
+    if (headerFixed > Math.min(MAX_TABLE_HEADER_BYTES, Math.floor(budget / 2))) {
+      for (const line of [seg.header, seg.sep, ...seg.rows]) {
+        for (const piece of splitByCodePoints(line, budget)) pushDirect(piece);
+      }
+      continue;
+    }
+
+    const whole = renderTable(seg);
+    if (utf8Bytes(whole) <= budget) {
+      append(whole);
       continue;
     }
 
     flush();
     let group: string[] = [];
-    for (const row of seg.rows) {
-      const candidate = [...group, row];
-      if (utf8Bytes(renderTable({ ...seg, rows: candidate })) > budget && group.length > 0) {
-        chunks.push(renderTable({ ...seg, rows: group }));
+    let groupBytes = 0;
+    const emitGroup = (): void => {
+      if (group.length > 0) {
+        pushChunk(renderTable({ ...seg, rows: group }));
         group = [];
+        groupBytes = 0;
       }
+    };
+
+    for (const row of seg.rows) {
+      const rowBytes = utf8Bytes(row);
+      if (group.length > 0 && headerFixed + groupBytes + 1 + rowBytes > budget) emitGroup();
+
+      if (group.length === 0 && headerFixed + 1 + rowBytes > budget) {
+        const pieceBudget = Math.max(1, budget - headerFixed - 1);
+        for (const piece of splitByCodePoints(row, pieceBudget)) {
+          pushChunk(renderTable({ ...seg, rows: [piece] }));
+        }
+        continue;
+      }
+
+      groupBytes += 1 + rowBytes;
       group.push(row);
     }
-    if (group.length > 0) chunks.push(renderTable({ ...seg, rows: group }));
+    emitGroup();
   }
 
   flush();
@@ -288,6 +389,10 @@ export function buildCardChunks(
   content: string,
   maxContentBytes: number = DEFAULT_CONTENT_BYTES,
 ): CardChunk[] {
+  if (utf8Bytes(content) > MAX_INPUT_BYTES) {
+    content = `${capUtf8(content, MAX_INPUT_BYTES)}\n\n（内容超过 1MB，已截断；完整内容见终端/Web）`;
+  }
+
   let budget = Math.max(1, maxContentBytes);
 
   for (let attempt = 0; attempt < 3; attempt++) {

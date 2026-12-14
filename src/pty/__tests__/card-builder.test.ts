@@ -59,6 +59,13 @@ describe('paginateMarkdown', () => {
       expect(c.startsWith('| 编号 | 内容 |\n| --- | --- |')).toBe(true);
     }
   });
+
+  it('超长围栏 info-string 被截断，不放大输出', () => {
+    const input = '```' + 'x'.repeat(100000) + '\ncode\n```';
+    const chunks = paginateMarkdown(input, 24000);
+    const total = chunks.reduce((n, c) => n + bytes(c), 0);
+    expect(total).toBeLessThan(30000);
+  });
 });
 
 describe('splitMarkdownTables', () => {
@@ -85,5 +92,12 @@ describe('buildCardChunks', () => {
       const card = buildCard2(c.color, c.title, c.content);
       expect(bytes(JSON.stringify(card))).toBeLessThanOrEqual(30 * 1024);
     }
+  });
+
+  it('超过 1MB 的输入有明确提示', () => {
+    const input = '中'.repeat(400000); // ~1.2MB UTF-8
+    const chunks = buildCardChunks('green', 't', input, 24000);
+    expect(chunks.length).toBeGreaterThan(1);
+    expect(chunks.at(-1)!.content).toContain('内容超过 1MB');
   });
 });
