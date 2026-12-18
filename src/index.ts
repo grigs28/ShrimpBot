@@ -266,10 +266,7 @@ async function startWebOnlyMode(): Promise<void> {
     process.stdin.resume();
     process.stdin.on('data', (data: Buffer) => {
       const input = data.toString();
-      if (input === '\x03' || input === '\x04') {
-        pty.stop();
-        process.exit(0);
-      }
+      // Ctrl+C / Ctrl+D 透传给 Claude 自己处理；sbot 不因 Ctrl+C 退出
       pty.writeRaw(input);
     });
     const resize = () => {
@@ -284,7 +281,10 @@ async function startWebOnlyMode(): Promise<void> {
     pty.stop();
     process.exit(0);
   };
-  process.on('SIGINT', cleanup);
+  // Ctrl+C 已透传给 Claude；这里的 SIGINT 只处理 kill -INT/非 TTY，忽略以免中断 sbot
+  process.on('SIGINT', () => {
+    logger.info('Main', '收到 SIGINT，已忽略（停止请用 SIGTERM）');
+  });
   process.on('SIGTERM', cleanup);
 }
 
@@ -393,13 +393,13 @@ async function startBridgeMode(): Promise<void> {
     }, 3000);
   }
 
+  // Ctrl+C 由 PTY 透传给 Claude；这里收到的 SIGINT 只可能来自 kill -INT/非 TTY。
+  // 忽略 SIGINT，避免 sbot 被中断；受控停止用 SIGTERM 或 systemctl stop。
   process.on('SIGINT', () => {
-    logger.info('Main', '收到 SIGINT，关闭...');
-    bridge.stop();
-    logger.close();
-    process.exit(0);
+    logger.info('Main', '收到 SIGINT，已忽略（停止请用 SIGTERM 或 systemctl stop）');
   });
   process.on('SIGTERM', () => {
+    logger.info('Main', '收到 SIGTERM，关闭...');
     bridge.stop();
     logger.close();
     process.exit(0);

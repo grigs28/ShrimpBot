@@ -216,14 +216,18 @@ export class FeishuBridge {
         }
         logger.error(this.tag, `PTY 错误: ${event.error.message}`);
       } else if (event.type === 'exit') {
+        if (this.stopped) return; // 主动 stop（SIGTERM/systemctl stop）流程，不再重启
         const targetChatId = this.responseChatId || this.defaultChatId;
+        logger.warn(this.tag, `Claude PTY 退出: code=${event.code}，sbot 保持运行，等待自动重启`);
+        // 复位本轮状态与就绪门闸；PTYManager.onExit 之后会自动 scheduleRestart
+        this.beginRound();
+        this.readyGate = new ReadyGate();
+        this.claudeBusy = false;
         if (targetChatId) {
-          void this.sendIndependentCard(targetChatId, 'red', '🔴 进程退出', `Claude 进程已退出（code=${event.code}），请重新启动 sbot`);
+          void this.sendIndependentCard(targetChatId, 'red', '🔴 进程退出', `Claude 进程已退出（code=${event.code}），sbot 保持运行，正在自动重启...`);
         }
-        logger.info(this.tag, `Claude PTY 退出: code=${event.code}，关闭 Bridge`);
-        this.stop();
-        // 给飞书发送留 2s 时间再退出
-        setTimeout(() => process.exit(event.code || 0), 2000);
+        // 已排队的消息先派发；deliverText 会等新 PTY 的 ❯ 就绪
+        this.processQueue();
       }
     });
 
@@ -352,7 +356,9 @@ export class FeishuBridge {
     process.stdin.resume();
     process.stdin.on('data', (data: Buffer) => {
       const input = data.toString();
-      if (input === '\x03' || input === '\x04') { this.stop(); process.exit(0); }
+      // Ctrl+C / Ctrl+D 原样透传给 Claude，由 Claude 自己处理：
+      // 运行中第一次 Ctrl+C 中断当前任务；空闲时清输入，第二次才退出。
+      // Claude 若退出，由 PTY exit 分支自动重启，sbot 本身不退出。
       if (!this.firstMessageReceived && /[^\x00-\x1f\x7f]/.test(input)) {
         this.firstMessageReceived = true;
         logger.info(this.tag, '终端输入触发，开始转发 Claude 输出');
