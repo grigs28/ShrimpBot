@@ -34,6 +34,13 @@ describe('ReadyGate', () => {
     gate.markReady();
     await expect(Promise.all([first, second])).resolves.toEqual([true, true]);
   });
+
+  it('discard：等待中的请求立即解析 false（PTY 重启时丢弃旧等待者）', async () => {
+    const gate = new ReadyGate();
+    const waiting = gate.waitReady(1000);
+    gate.discard();
+    await expect(waiting).resolves.toBe(false);
+  });
 });
 
 describe('deliverWhenReady（等就绪再投递，超时 fail-open）', () => {

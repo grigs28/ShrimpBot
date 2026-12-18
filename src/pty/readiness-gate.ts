@@ -9,7 +9,7 @@
  * 因为 ❯ 只在解析到新的 PTY 输出时才触发——claude 空闲时静静地停在提示符上、
  * 不产出输出，若把"就绪"按每轮消息重置，就再也没有事件能恢复它，
  * 门闸会一直等到超时（实机踩过：每条消息白等 30 秒）。
- * PTY 崩溃时整个进程退出重来，新进程天然是新的门闸，无需在进程内重置。
+ * PTY 崩溃重启时，由 Bridge 丢弃旧门闸并新建一个（见 discard）。
  *
  * 契约：**永不挂住调用方**——超时 fail-open 返回 false，调用方照常投递。
  */
@@ -48,6 +48,19 @@ export class ReadyGate {
       };
       this.waiters.push(waiter);
     });
+  }
+
+  /**
+   * 丢弃所有等待者（PTY 重启/停止时调用）：立即解析 false，
+   * 调用方必须检查门闸是否已被替换，不能把旧轮次消息投给新会话。
+   */
+  discard(): void {
+    const pending = this.waiters;
+    this.waiters = [];
+    for (const waiter of pending) {
+      clearTimeout(waiter.timer);
+      waiter.resolve(false);
+    }
   }
 }
 

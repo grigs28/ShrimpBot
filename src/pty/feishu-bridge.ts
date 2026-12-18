@@ -221,6 +221,7 @@ export class FeishuBridge {
         logger.warn(this.tag, `Claude PTY 退出: code=${event.code}，sbot 保持运行，等待自动重启`);
         // 复位本轮状态与就绪门闸；PTYManager.onExit 之后会自动 scheduleRestart
         this.beginRound();
+        this.readyGate.discard();
         this.readyGate = new ReadyGate();
         this.claudeBusy = false;
         if (targetChatId) {
@@ -694,13 +695,23 @@ export class FeishuBridge {
    * 根本不显示 ❯，门闸会白等到超时才放行。
    */
   private async deliverText(text: string): Promise<void> {
+    const gate = this.readyGate;
+    let delivered = false;
     try {
       const ready = await deliverWhenReady(
-        this.readyGate,
-        () => this.sendToPty(text),
+        gate,
+        () => {
+          // PTY 已重启（门闸被替换）或 sbot 停止：绝不能把上一轮消息投给新会话
+          if (this.stopped || this.readyGate !== gate || !this.pty.isRunning()) {
+            logger.warn(this.tag, 'PTY 已重启/停止，丢弃上一轮待投递消息');
+            return;
+          }
+          delivered = true;
+          this.sendToPty(text);
+        },
         FeishuBridge.READY_TIMEOUT_MS,
       );
-      if (!ready) {
+      if (!ready && delivered) {
         logger.warn(this.tag, `等待 PTY 就绪超时(${FeishuBridge.READY_TIMEOUT_MS}ms)，已强制投递`);
       }
     } catch (err) {
